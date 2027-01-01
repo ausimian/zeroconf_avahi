@@ -99,10 +99,13 @@ defmodule ZeroconfAvahi.MixProject do
           Zeroconf.Avahi.Server
         ],
         Codecs: [
-          Zeroconf.Avahi.Codec
+          Zeroconf.Avahi.Codec,
+          Zeroconf.Avahi.Codec.Flags,
+          Zeroconf.Avahi.Codec.Messages
         ],
         "State Machines": [
-          Zeroconf.Avahi.Machine
+          Zeroconf.Avahi.Machine,
+          Zeroconf.Avahi.Machine.EntryGroup
         ]
       ]
     ]

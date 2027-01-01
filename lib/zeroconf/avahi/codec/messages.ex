@@ -58,7 +58,8 @@ defmodule Zeroconf.Avahi.Codec.Messages do
           optional(:flags) => non_neg_integer(),
           optional(:domain) => String.t() | nil,
           optional(:host) => String.t() | nil,
-          optional(:txt) => [txt_input()]
+          optional(:txt) => [txt_input()],
+          optional(:subtypes) => [String.t()]
         }
 
   @type add_service_subtype_params :: %{

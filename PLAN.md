@@ -59,13 +59,13 @@ Linux System D-Bus (`org.freedesktop.Avahi.Server2`) using `rebus`.
 
 ---
 
-## Phase 4 — Live Linux Integration Tests & CI
+## Phase 4 — Live Linux Integration Tests & CI (Complete)
 
-- Integration tests tagged `:avahi` running against a real `avahi-daemon` on
-  Linux (publishing services, TXT updates, `.local` host aliases with
-  `AVAHI_PUBLISH_NO_REVERSE`, collision vs `auto_rename: true`, browsing,
-  resolving to `:inet.ip_address()` tuples, and reverse lookup).
-- GitHub Actions workflow: `mix precommit` on Ubuntu and macOS (verifying
-  macOS compilation without NIFs), `dialyzer` + `docs --warnings-as-errors`,
-  live `avahi-daemon` integration tests on Ubuntu, and `mix test.laws` in
-  `MIX_ENV=laws`.
+- [x] Integration tests tagged `:avahi` running against a real `avahi-daemon` on
+      Linux (publishing services, TXT updates, `.local` host aliases with
+      `AVAHI_PUBLISH_NO_REVERSE`, collision vs `auto_rename: true`, browsing,
+      resolving to `:inet.ip_address()` tuples, and reverse lookup).
+- [x] GitHub Actions workflow: `mix precommit` on Ubuntu and macOS (verifying
+      macOS compilation without NIFs), `dialyzer` + `docs --warnings-as-errors`,
+      live `avahi-daemon` integration tests on Ubuntu, and `mix test.laws` in
+      `MIX_ENV=laws`.
