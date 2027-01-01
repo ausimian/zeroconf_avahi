@@ -23,11 +23,13 @@ end
 
 ## Documentation
 
-- [Implementation Plan](PLAN.md) — Phased roadmap for the Avahi D-Bus backend.
+- [Implementation Plan](https://github.com/ausimian/zeroconf_avahi/blob/main/PLAN.md)
+  — Phased roadmap for the Avahi D-Bus backend.
 - [Lynx Verification Plan](LYNX_PROOF_PLAN.md) — Acyclic layer boundaries and
   Lean 4 formal verification targets via Lynx.
-- [Contributor & Agent Instructions](AGENTS.md) — Workflow, commit attribution,
-  verification commands, and repository conventions.
+- [Contributor & Agent Instructions](https://github.com/ausimian/zeroconf_avahi/blob/main/AGENTS.md)
+  — Workflow, commit attribution, verification commands, and repository
+  conventions.
 - [Core API Design](https://github.com/ausimian/zeroconf/blob/main/API_DESIGN.md)
   — Public `Zeroconf` API and `Zeroconf.Backend` contract.
 

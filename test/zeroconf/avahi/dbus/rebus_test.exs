@@ -120,6 +120,150 @@ defmodule Zeroconf.Avahi.DBus.RebusTest do
       assert {:ok, ^rule} = RebusAdapter.resolve_rule_sender(self(), rule, 5_000, caller)
     end
 
+    test "auto-activates Avahi via Server2.GetState and retries GetNameOwner on NameHasNoOwner for ServiceResolver" do
+      rule = %{
+        sender: "org.freedesktop.Avahi",
+        interface: "org.freedesktop.Avahi.ServiceResolver"
+      }
+
+      {:ok, agent} = Agent.start_link(fn -> [] end)
+
+      caller = fn %Rebus.Message{header_fields: headers, body: body}, _timeout ->
+        step =
+          Agent.get_and_update(agent, fn calls ->
+            next = calls ++ [{headers.destination, headers.interface, headers.member, body}]
+            {length(next), next}
+          end)
+
+        case step do
+          1 ->
+            err =
+              Rebus.Message.new!(:error,
+                error_name: "org.freedesktop.DBus.Error.NameHasNoOwner",
+                reply_serial: 1,
+                signature: "s",
+                body: ["Could not get owner of name 'org.freedesktop.Avahi'"]
+              )
+
+            {:error, {:dbus_error, err}}
+
+          2 ->
+            assert headers.destination == "org.freedesktop.Avahi"
+            assert headers.path == "/"
+            assert headers.interface == "org.freedesktop.Avahi.Server2"
+            assert headers.member == "GetState"
+            assert body == []
+
+            reply =
+              Rebus.Message.new!(:method_return,
+                reply_serial: 2,
+                signature: "i",
+                body: [2]
+              )
+
+            {:ok, reply}
+
+          3 ->
+            assert headers.destination == "org.freedesktop.DBus"
+            assert headers.member == "GetNameOwner"
+            assert body == ["org.freedesktop.Avahi"]
+
+            reply =
+              Rebus.Message.new!(:method_return,
+                reply_serial: 3,
+                signature: "s",
+                body: [":1.77"]
+              )
+
+            {:ok, reply}
+        end
+      end
+
+      assert {:ok, %{sender: ":1.77", interface: "org.freedesktop.Avahi.ServiceResolver"}} =
+               RebusAdapter.resolve_rule_sender(self(), rule, 5_000, caller)
+
+      assert Agent.get(agent, & &1) == [
+               {"org.freedesktop.DBus", "org.freedesktop.DBus", "GetNameOwner",
+                ["org.freedesktop.Avahi"]},
+               {"org.freedesktop.Avahi", "org.freedesktop.Avahi.Server2", "GetState", []},
+               {"org.freedesktop.DBus", "org.freedesktop.DBus", "GetNameOwner",
+                ["org.freedesktop.Avahi"]}
+             ]
+
+      Agent.stop(agent)
+    end
+
+    test "returns error instead of well-known sender when ServiceResolver activation or retry fails" do
+      rule = %{
+        sender: "org.freedesktop.Avahi",
+        interface: "org.freedesktop.Avahi.ServiceResolver"
+      }
+
+      name_has_no_owner =
+        Rebus.Message.new!(:error,
+          error_name: "org.freedesktop.DBus.Error.NameHasNoOwner",
+          reply_serial: 1,
+          signature: "s",
+          body: ["no owner"]
+        )
+
+      # Case 1: activation call (GetState) fails
+      activation_fail_caller = fn %Rebus.Message{header_fields: headers}, _timeout ->
+        case headers.member do
+          "GetNameOwner" ->
+            {:error, {:dbus_error, name_has_no_owner}}
+
+          "GetState" ->
+            err =
+              Rebus.Message.new!(:error,
+                error_name: "org.freedesktop.DBus.Error.ServiceUnknown",
+                reply_serial: 2,
+                signature: "s",
+                body: ["not activatable"]
+              )
+
+            {:error, {:dbus_error, err}}
+        end
+      end
+
+      assert {:error,
+              {:dbus_error, {"org.freedesktop.DBus.Error.ServiceUnknown", "not activatable"}}} =
+               RebusAdapter.resolve_rule_sender(self(), rule, 5_000, activation_fail_caller)
+
+      # Case 2: activation succeeds, but retry GetNameOwner still returns NameHasNoOwner
+      retry_no_owner_caller = fn %Rebus.Message{header_fields: headers}, _timeout ->
+        case headers.member do
+          "GetNameOwner" ->
+            {:error, {:dbus_error, name_has_no_owner}}
+
+          "GetState" ->
+            {:ok, Rebus.Message.new!(:method_return, reply_serial: 2, signature: "i", body: [2])}
+        end
+      end
+
+      assert {:error, {:dbus_error, {"org.freedesktop.DBus.Error.NameHasNoOwner", "no owner"}}} =
+               RebusAdapter.resolve_rule_sender(self(), rule, 5_000, retry_no_owner_caller)
+
+      # Case 3: activation succeeds, but retry GetNameOwner returns a non-unique name
+      retry_non_unique_caller = fn %Rebus.Message{header_fields: headers}, _timeout ->
+        case headers.member do
+          "GetNameOwner" ->
+            {:ok,
+             Rebus.Message.new!(:method_return,
+               reply_serial: 3,
+               signature: "s",
+               body: ["org.freedesktop.Avahi"]
+             )}
+
+          "GetState" ->
+            {:ok, Rebus.Message.new!(:method_return, reply_serial: 2, signature: "i", body: [2])}
+        end
+      end
+
+      assert {:error, :invalid_bus_reply} =
+               RebusAdapter.resolve_rule_sender(self(), rule, 5_000, retry_non_unique_caller)
+    end
+
     test "propagates other D-Bus and transport errors cleanly" do
       rule = %{sender: "org.freedesktop.Avahi", path: "/Client0/Obj1"}
 

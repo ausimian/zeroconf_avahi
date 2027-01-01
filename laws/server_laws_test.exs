@@ -142,7 +142,7 @@ defmodule Zeroconf.Avahi.ServerLawDBus do
         id: mid,
         conn_id: conn_id,
         owner: owner_pid,
-        path: Map.get(rule, :path, ""),
+        path: Map.get(rule, :path, nil),
         interface: Map.get(rule, :interface, ""),
         member: Map.get(rule, :member, nil)
       }
@@ -348,9 +348,10 @@ defmodule Zeroconf.Avahi.ServerLawDBus do
   defp deliver_signals([], _path, _interface, _member, _body), do: :ok
 
   defp deliver_signals([m | rest], path, interface, member, body) do
+    path_ok? = m.path == nil or m.path === path
     member_ok? = m.member == nil or m.member === member
 
-    if m.path === path and m.interface === interface and member_ok? do
+    if path_ok? and m.interface === interface and member_ok? do
       signal = %{path: path, interface: interface, member: member, body: body}
       Kernel.send(m.owner, {:law_dbus_signal, m.conn_id, m.id, signal})
     end

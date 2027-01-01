@@ -14,6 +14,8 @@ defmodule Zeroconf.Avahi.DBus.Rebus do
     deps: [Zeroconf.Avahi.Codec, Zeroconf.Avahi.DBus],
     exports: []
 
+  alias Zeroconf.Avahi.Codec.Messages
+
   @dbus_service "org.freedesktop.DBus"
   @dbus_path "/org/freedesktop/DBus"
   @dbus_interface "org.freedesktop.DBus"
@@ -157,9 +159,12 @@ defmodule Zeroconf.Avahi.DBus.Rebus do
   end
 
   @doc false
-  @spec resolve_rule_sender(pid(), map(), non_neg_integer(), (Rebus.Message.t(),
-                                                              non_neg_integer() ->
-                                                                term())) ::
+  @spec resolve_rule_sender(
+          pid(),
+          map(),
+          non_neg_integer(),
+          (Rebus.Message.t(), non_neg_integer() -> term()) | nil
+        ) ::
           {:ok, map()} | {:error, term()}
   def resolve_rule_sender(pid, rule_map, timeout, caller \\ nil) do
     case Map.fetch(rule_map, :sender) do
@@ -173,7 +178,16 @@ defmodule Zeroconf.Avahi.DBus.Rebus do
 
   defp maybe_resolve_well_known_sender(pid, rule_map, sender, timeout, caller) do
     if well_known_external_sender?(sender) do
-      call_get_name_owner(pid, rule_map, sender, timeout, caller)
+      ctx = %{
+        pid: pid,
+        rule_map: rule_map,
+        sender: sender,
+        deadline: System.monotonic_time(:millisecond) + timeout,
+        initial_timeout: timeout,
+        caller: caller
+      }
+
+      call_get_name_owner(ctx, timeout, true)
     else
       {:ok, rule_map}
     end
@@ -189,7 +203,13 @@ defmodule Zeroconf.Avahi.DBus.Rebus do
   # resolves well-known senders asynchronously after `add_match/3` returns,
   # which would drop initial directed signals emitted during `Start()` / `Commit()`.
   # Using the unique bus name matches synchronously in `Rebus.MatchRule`.
-  defp call_get_name_owner(pid, rule_map, sender, timeout, caller) do
+  #
+  # When `GetNameOwner` returns `NameHasNoOwner` for a non-`Server2` Avahi rule
+  # (e.g., the connection-scoped `ServiceResolver` watch installed before the
+  # first `ServiceResolverPrepare`), bus-activate `avahi-daemon` via
+  # `Server2.GetState` and retry `GetNameOwner` once so directed-signal rules
+  # never fall back to a well-known sender.
+  defp call_get_name_owner(ctx, call_timeout, allow_activate?) do
     with {:ok, msg} <-
            Rebus.Message.new(:method_call,
              destination: @dbus_service,
@@ -197,44 +217,106 @@ defmodule Zeroconf.Avahi.DBus.Rebus do
              interface: @dbus_interface,
              member: "GetNameOwner",
              signature: "s",
-             body: [sender]
+             body: [ctx.sender]
            ) do
-      reply =
-        if is_function(caller, 2),
-          do: caller.(msg, timeout),
-          else: Rebus.call(pid, msg, timeout)
-
-      handle_name_owner_reply(reply, rule_map)
+      ctx
+      |> invoke_call(msg, call_timeout)
+      |> handle_name_owner_reply(ctx, allow_activate?)
     end
   end
 
+  defp invoke_call(%{caller: caller}, msg, timeout) when is_function(caller, 2) do
+    caller.(msg, timeout)
+  end
+
+  defp invoke_call(%{pid: pid}, msg, timeout) do
+    Rebus.call(pid, msg, timeout)
+  end
+
   defp handle_name_owner_reply(
-         {:ok, %Rebus.Message{type: :method_return, body: [unique_owner]}},
-         rule_map
+         {:ok,
+          %Rebus.Message{type: :method_return, body: [<<":", rest::binary>> = unique_owner]}},
+         %{rule_map: rule_map},
+         _allow_activate?
        )
-       when is_binary(unique_owner) and byte_size(unique_owner) > 0 do
+       when byte_size(rest) > 0 do
     {:ok, Map.put(rule_map, :sender, unique_owner)}
   end
 
   defp handle_name_owner_reply(
          {:error,
-          {:dbus_error, %Rebus.Message{header_fields: %{error_name: @name_has_no_owner}}}},
-         rule_map
+          {:dbus_error,
+           %Rebus.Message{header_fields: %{error_name: @name_has_no_owner} = headers, body: body}}},
+         ctx,
+         allow_activate?
        ) do
-    # Only reachable before bus activation (e.g. `Server2.StateChanged` watch in
-    # `init/1`). Keep the well-known sender for broadcast daemon signals.
-    {:ok, rule_map}
+    handle_name_has_no_owner(ctx, allow_activate?, headers, body)
   end
 
   defp handle_name_owner_reply(
          {:error, {:dbus_error, %Rebus.Message{header_fields: headers, body: body}}},
-         _rule_map
+         _ctx,
+         _allow_activate?
        ) do
     {:error, format_dbus_error(headers, body)}
   end
 
-  defp handle_name_owner_reply({:error, reason}, _rule_map), do: {:error, reason}
-  defp handle_name_owner_reply(_unexpected, _rule_map), do: {:error, :invalid_bus_reply}
+  defp handle_name_owner_reply({:error, reason}, _ctx, _allow_activate?), do: {:error, reason}
+
+  defp handle_name_owner_reply(_unexpected, _ctx, _allow_activate?),
+    do: {:error, :invalid_bus_reply}
+
+  defp handle_name_has_no_owner(%{rule_map: rule_map} = ctx, allow_activate?, headers, body) do
+    cond do
+      pre_activation_broadcast_watch?(rule_map) ->
+        # Only reachable before bus activation for `Server2` broadcast watches
+        # installed in `init/1`. Never keep a well-known sender on directed-signal
+        # interfaces such as `ServiceResolver`.
+        {:ok, rule_map}
+
+      allow_activate? and ctx.sender == Messages.destination() ->
+        activate_and_retry_name_owner(ctx)
+
+      true ->
+        {:error, format_dbus_error(headers, body)}
+    end
+  end
+
+  defp pre_activation_broadcast_watch?(rule_map) do
+    Map.get(rule_map, :interface) == Messages.server2_interface()
+  end
+
+  defp activate_and_retry_name_owner(ctx) do
+    with {:ok, activate_ms} <- remaining_budget(ctx.deadline, ctx.initial_timeout),
+         :ok <- activate_avahi(ctx, activate_ms),
+         {:ok, retry_ms} <- remaining_budget(ctx.deadline, ctx.initial_timeout) do
+      call_get_name_owner(ctx, retry_ms, false)
+    end
+  end
+
+  defp activate_avahi(ctx, timeout) do
+    with {:ok, msg} <-
+           Rebus.Message.new(:method_call,
+             destination: Messages.destination(),
+             path: Messages.server_path(),
+             interface: Messages.server2_interface(),
+             member: "GetState"
+           ) do
+      case invoke_call(ctx, msg, timeout) do
+        {:ok, %Rebus.Message{type: :method_return}} ->
+          :ok
+
+        {:error, {:dbus_error, %Rebus.Message{header_fields: headers, body: body}}} ->
+          {:error, format_dbus_error(headers, body)}
+
+        {:error, reason} ->
+          {:error, reason}
+
+        _unexpected ->
+          {:error, :invalid_bus_reply}
+      end
+    end
+  end
 
   defp remaining_budget(_deadline, 0), do: {:ok, 0}
 

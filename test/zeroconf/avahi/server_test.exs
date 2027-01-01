@@ -419,6 +419,87 @@ defmodule Zeroconf.Avahi.ServerTest do
       refute FakeDBus.state(bus).start_before_match?
       assert FakeDBus.active_objects(bus) == %{}
       :ok = Server.stop(server)
+      assert FakeDBus.active_matches(bus) == %{}
+    end
+
+    test "resolve_service_meta captures early Found signal emitted during ServiceResolverPrepare before Start()" do
+      found_body = [
+        11,
+        0,
+        "Early",
+        "_http._tcp",
+        "local",
+        "early.local",
+        0,
+        "",
+        8081,
+        [~c"k=v"],
+        13
+      ]
+
+      {bus, server} = start_server(watch_daemon: false)
+
+      FakeDBus.set_script(bus, "ServiceResolverPrepare", [
+        {:callback,
+         fn _call, st ->
+           id = st.next_obj_id
+           path = "/Client0/ServiceResolver#{id}"
+           [{conn_id, _owner}] = Map.to_list(st.connections)
+           iface = Messages.service_resolver_interface()
+
+           obj = %{conn_id: conn_id, interface: iface, started?: false}
+           updated = %{st | next_obj_id: id + 1, objects: Map.put(st.objects, path, obj)}
+
+           # Simulate Avahi 0.8 firing Found immediately upon Prepare, before
+           # per-object add_match(path) or Start() runs.
+           signal = %{path: path, interface: iface, member: "Found", body: found_body}
+
+           Enum.each(updated.matches, fn {ref, %{conn_id: cid, owner: owner, rule: rule}} ->
+             if Map.get(rule, :interface) == iface and not Map.has_key?(rule, :path) do
+               send(owner, {:fake_dbus_signal, cid, ref, signal})
+             end
+           end)
+
+           {{:ok, [path]}, updated}
+         end}
+      ])
+
+      assert {:ok, %{name: "Early", host: "early.local", port: 8081, txt: ["k=v"]}} =
+               Server.resolve_service_meta(server, %{
+                 name: "Early",
+                 type: "_http._tcp",
+                 domain: "local"
+               })
+
+      refute FakeDBus.state(bus).start_before_match?
+      assert FakeDBus.active_objects(bus) == %{}
+
+      # Second resolve reuses the single connection-scoped ServiceResolver match rule
+      FakeDBus.set_script(bus, {:on_start, Messages.service_resolver_interface()}, [
+        {:signals, [{"Found", found_body}]}
+      ])
+
+      assert {:ok, %{name: "Early", port: 8081}} =
+               Server.resolve_service_meta(server, %{
+                 name: "Early",
+                 type: "_http._tcp",
+                 domain: "local"
+               })
+
+      iface_matches =
+        FakeDBus.trace(bus)
+        |> Enum.count(fn
+          {:add_match, %{interface: "org.freedesktop.Avahi.ServiceResolver"} = rule} ->
+            not Map.has_key?(rule, :path)
+
+          _ ->
+            false
+        end)
+
+      assert iface_matches == 1
+
+      :ok = Server.stop(server)
+      assert FakeDBus.active_matches(bus) == %{}
     end
 
     test "resolve_service_meta frees resolver on Failure and on timeout" do

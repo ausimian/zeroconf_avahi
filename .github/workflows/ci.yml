@@ -1,0 +1,150 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-22.04
+    env:
+      MIX_ENV: test
+    steps:
+      - uses: actions/checkout@v7
+      - uses: erlef/setup-beam@v1
+        with:
+          version-file: .tool-versions
+          version-type: strict
+      - uses: actions/cache@v6
+        with:
+          path: |
+            deps
+            _build
+          key: mix-test-ubuntu-22.04-${{ hashFiles('.tool-versions', 'mix.lock') }}
+          restore-keys: |
+            mix-test-ubuntu-22.04-
+      - run: mix deps.get
+      - run: mix precommit
+
+  test-macos:
+    runs-on: macos-latest
+    env:
+      MIX_ENV: test
+    steps:
+      - uses: actions/checkout@v7
+      - uses: erlef/setup-beam@v1
+        with:
+          version-file: .tool-versions
+          version-type: strict
+      - uses: actions/cache@v6
+        with:
+          path: |
+            deps
+            _build
+          key: mix-test-macos-${{ runner.arch }}-${{ hashFiles('.tool-versions', 'mix.lock') }}
+          restore-keys: |
+            mix-test-macos-${{ runner.arch }}-
+      - run: mix deps.get
+      - run: mix precommit
+
+  integration-avahi:
+    runs-on: ubuntu-22.04
+    env:
+      MIX_ENV: test
+    steps:
+      - uses: actions/checkout@v7
+      - uses: erlef/setup-beam@v1
+        with:
+          version-file: .tool-versions
+          version-type: strict
+      - uses: actions/cache@v6
+        with:
+          path: |
+            deps
+            _build
+          key: mix-test-ubuntu-22.04-${{ hashFiles('.tool-versions', 'mix.lock') }}
+          restore-keys: |
+            mix-test-ubuntu-22.04-
+      - name: Install and start dbus and avahi-daemon
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y dbus avahi-daemon avahi-utils
+          sudo systemctl start dbus || sudo service dbus start
+          sudo systemctl start avahi-daemon || sudo service avahi-daemon start
+          grep -E '^(enable-dbus|use-ipv4|use-ipv6)' /etc/avahi/avahi-daemon.conf || true
+      - name: Wait for avahi-daemon on System D-Bus
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 30); do
+            if version=$(dbus-send --system --dest=org.freedesktop.Avahi --type=method_call --print-reply / org.freedesktop.Avahi.Server2.GetVersionString 2>/dev/null) &&
+               dbus-send --system --dest=org.freedesktop.Avahi --type=method_call --print-reply / org.freedesktop.Avahi.Server2.GetState 2>/dev/null | grep -q 'int32 2'; then
+              echo "$version"
+              break
+            fi
+            if [ "$i" -eq 30 ]; then
+              echo "avahi-daemon did not become ready on System D-Bus in time" >&2
+              systemctl status dbus avahi-daemon --no-pager || true
+              exit 1
+            fi
+            sleep 1
+          done
+      - run: mix deps.get
+      - run: mix test --only avahi --trace
+
+  dialyzer:
+    runs-on: ubuntu-22.04
+    env:
+      MIX_ENV: dev
+    steps:
+      - uses: actions/checkout@v7
+      - uses: erlef/setup-beam@v1
+        with:
+          version-file: .tool-versions
+          version-type: strict
+      - uses: actions/cache@v6
+        with:
+          path: |
+            deps
+            _build
+            priv/plts
+          key: mix-dialyzer-ubuntu-22.04-${{ hashFiles('.tool-versions', 'mix.lock') }}
+          restore-keys: |
+            mix-dialyzer-ubuntu-22.04-
+      - run: mix deps.get
+      - run: mix dialyzer
+      - run: mix docs --warnings-as-errors
+
+  laws:
+    # Pin to ubuntu-22.04 (glibc 2.35) until https://github.com/josevalim/lynx/issues/85 is fixed.
+    runs-on: ubuntu-22.04
+    env:
+      MIX_ENV: laws
+    steps:
+      - uses: actions/checkout@v7
+      - uses: erlef/setup-beam@v1
+        with:
+          version-file: .tool-versions
+          version-type: strict
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.elan
+            deps
+            _build
+          key: mix-laws-ubuntu-22.04-${{ hashFiles('.tool-versions', 'lean-toolchain', 'mix.lock') }}
+          restore-keys: |
+            mix-laws-ubuntu-22.04-
+      - name: Install elan (Lean 4)
+        run: |
+          if [ ! -x "$HOME/.elan/bin/elan" ]; then
+            curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain "$(cat lean-toolchain)"
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - run: mix deps.get
+      - run: mix test.laws --trace

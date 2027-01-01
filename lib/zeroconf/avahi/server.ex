@@ -70,9 +70,11 @@ defmodule Zeroconf.Avahi.Server do
           next_id: handle_id(),
           handles: %{optional(handle_id()) => handle_entry()},
           by_match_ref: %{optional(DBus.match_ref()) => handle_id()},
+          by_path: %{optional(String.t()) => handle_id()},
           handle_order: [handle_id()],
           server_state_match: DBus.match_ref() | nil,
-          name_owner_match: DBus.match_ref() | nil
+          name_owner_match: DBus.match_ref() | nil,
+          service_resolver_match: DBus.match_ref() | nil
         }
 
   defstruct [
@@ -85,9 +87,11 @@ defmodule Zeroconf.Avahi.Server do
     next_id: 1,
     handles: %{},
     by_match_ref: %{},
+    by_path: %{},
     handle_order: [],
     server_state_match: nil,
-    name_owner_match: nil
+    name_owner_match: nil,
+    service_resolver_match: nil
   ]
 
   # ---------------------------------------------------------------------------
@@ -538,10 +542,20 @@ defmodule Zeroconf.Avahi.Server do
   defp handle_resolve_service_meta(state, params, from) do
     case build_resolve_service_meta_prepare(params, state.call_timeout) do
       {:ok, prepare, timeout} ->
+        start_service_resolver(state, prepare, timeout, from)
+
+      {:error, reason} ->
+        {:reply, {:error, reason}, state}
+    end
+  end
+
+  defp start_service_resolver(state, prepare, timeout, from) do
+    case ensure_service_resolver_match(state) do
+      {:ok, matched_state} ->
         entry_opts = %{sink: nil, waiter: from, timeout: timeout, machine: nil}
 
         case start_prepared_handle(
-               state,
+               matched_state,
                :service_resolver,
                prepare,
                Messages.service_resolver_interface(),
@@ -554,8 +568,37 @@ defmodule Zeroconf.Avahi.Server do
             {:reply, {:error, reason}, next_state}
         end
 
+      {:error, reason, next_state} ->
+        {:reply, {:error, reason}, next_state}
+    end
+  end
+
+  # In Avahi 0.8 (Ubuntu 22.04 / Debian 12), `ServiceResolverPrepare` eagerly
+  # starts internal record browsers and can emit a directed `Found` signal
+  # before the client attaches a per-object path match rule or calls `Start()`.
+  # Installing a connection-scoped interface match rule once before calling
+  # `ServiceResolverPrepare` ensures those early directed signals are queued
+  # and dispatched by `signal.path` once the handle is registered.
+  defp ensure_service_resolver_match(%__MODULE__{service_resolver_match: ref} = state)
+       when ref != nil do
+    {:ok, state}
+  end
+
+  defp ensure_service_resolver_match(state) do
+    rule = %{
+      sender: Messages.destination(),
+      interface: Messages.service_resolver_interface()
+    }
+
+    case state.dbus.add_match(state.conn, rule) do
+      {:ok, match_ref} ->
+        {:ok, %{state | service_resolver_match: match_ref}}
+
+      {:error, :disconnected} ->
+        {:error, :disconnected, disconnect_state(state, :disconnected, false)}
+
       {:error, reason} ->
-        {:reply, {:error, reason}, state}
+        {:error, reason, state}
     end
   end
 
@@ -969,10 +1012,31 @@ defmodule Zeroconf.Avahi.Server do
       state.server_state_match != nil and match_ref === state.server_state_match ->
         handle_server_state_signal(state, signal)
 
+      state.service_resolver_match != nil and match_ref === state.service_resolver_match ->
+        dispatch_service_resolver_signal(state, signal)
+
       true ->
         dispatch_handle_signal(state, match_ref, signal)
     end
   end
+
+  defp dispatch_service_resolver_signal(state, %{path: path} = signal) do
+    case Map.fetch(state.by_path, path) do
+      {:ok, handle_id} ->
+        case Map.fetch(state.handles, handle_id) do
+          {:ok, %{kind: :service_resolver} = entry} ->
+            route_entry_signal(state, entry, signal)
+
+          _other ->
+            state
+        end
+
+      :error ->
+        state
+    end
+  end
+
+  defp dispatch_service_resolver_signal(state, _signal), do: state
 
   defp handle_name_owner_signal(state, %{
          interface: @dbus_interface,
@@ -1180,9 +1244,11 @@ defmodule Zeroconf.Avahi.Server do
         connected?: false,
         handles: %{},
         by_match_ref: %{},
+        by_path: %{},
         handle_order: [],
         server_state_match: nil,
-        name_owner_match: nil
+        name_owner_match: nil,
+        service_resolver_match: nil
     }
   end
 
@@ -1247,6 +1313,10 @@ defmodule Zeroconf.Avahi.Server do
 
     if state.name_owner_match != nil do
       _ = state.dbus.remove_match(state.conn, state.name_owner_match)
+    end
+
+    if state.service_resolver_match != nil do
+      _ = state.dbus.remove_match(state.conn, state.service_resolver_match)
     end
 
     :ok
@@ -1486,6 +1556,7 @@ defmodule Zeroconf.Avahi.Server do
       | next_id: handle_id + 1,
         handles: Map.put(state.handles, handle_id, entry),
         by_match_ref: Map.put(state.by_match_ref, match_ref, handle_id),
+        by_path: Map.put(state.by_path, path, handle_id),
         handle_order: [handle_id | state.handle_order]
     }
 
@@ -1512,7 +1583,7 @@ defmodule Zeroconf.Avahi.Server do
     }
   end
 
-  defp delete_handle(state, %{id: id, match_ref: match_ref}) do
+  defp delete_handle(state, %{id: id, path: path, match_ref: match_ref}) do
     next_by_match =
       if match_ref == nil do
         state.by_match_ref
@@ -1524,6 +1595,7 @@ defmodule Zeroconf.Avahi.Server do
       state
       | handles: Map.delete(state.handles, id),
         by_match_ref: next_by_match,
+        by_path: Map.delete(state.by_path, path),
         handle_order: remove_id(state.handle_order, id)
     }
   end

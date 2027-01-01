@@ -1,0 +1,609 @@
+defmodule Zeroconf.Avahi.IntegrationTest do
+  use ExUnit.Case, async: false
+
+  @moduletag :avahi
+
+  alias Zeroconf.Codec.Txt
+  alias Zeroconf.{Error, Instance, Record, Service}
+
+  @receive_timeout 5_000
+  @resolve_timeout 5_000
+
+  describe "Linux OS auto-detection" do
+    test "Zeroconf.start_link/0 auto-selects Zeroconf.Avahi on Linux and operates against avahi-daemon" do
+      assert {:unix, :linux} = :os.type()
+
+      zc = start_zeroconf([])
+      token = unique_token()
+      svc_name = "zc-auto-#{token}"
+      svc_type = unique_service_type(token)
+
+      assert {:ok, reg_ref, %Service{name: ^svc_name, type: ^svc_type, port: 4100}} =
+               Zeroconf.register_service(zc,
+                 name: svc_name,
+                 type: svc_type,
+                 port: 4100,
+                 txt: [{"auto", "true"}]
+               )
+
+      assert {:ok, browse_ref} = Zeroconf.browse_services(zc, svc_type)
+      instance = wait_for_service_added(browse_ref, svc_name, svc_type)
+
+      assert {:ok, %Service{name: ^svc_name, port: 4100, host: host} = resolved} =
+               Zeroconf.resolve_service(zc, instance, timeout: @resolve_timeout)
+
+      assert is_binary(host) and String.ends_with?(host, ".local")
+      assert [ip] = Enum.take(resolved.addresses, 1)
+      assert valid_ip?(ip)
+
+      assert :ok = Zeroconf.cancel(zc, browse_ref)
+      assert :ok = Zeroconf.cancel(zc, reg_ref)
+    end
+  end
+
+  describe "live avahi-daemon integration" do
+    test "publishes a service, browses it (including subtype), and resolves SRV, TXT, and IP stream" do
+      zc = start_zeroconf(backend: Zeroconf.Avahi)
+      token = unique_token()
+      svc_name = "zc-pub-#{token}"
+      svc_type = unique_service_type(token)
+      expected_txt = [{"version", "1"}, "tls"]
+
+      assert {:ok, reg_ref,
+              %Service{name: ^svc_name, type: ^svc_type, domain: "local", port: 4321}} =
+               Zeroconf.register_service(zc,
+                 name: svc_name,
+                 type: svc_type,
+                 port: 4321,
+                 txt: expected_txt,
+                 subtypes: ["_admin"]
+               )
+
+      assert {:ok, browse_ref} = Zeroconf.browse_services(zc, svc_type, domain: "local")
+      instance = wait_for_service_and_all_for_now(browse_ref, svc_name, svc_type)
+
+      assert %Instance{
+               name: ^svc_name,
+               type: ^svc_type,
+               domain: "local",
+               interface_index: if_idx
+             } = instance
+
+      assert if_idx > 0
+
+      assert {:ok, sub_ref} =
+               Zeroconf.browse_services(zc, "_admin._sub.#{svc_type}", domain: "local")
+
+      _sub_instance = wait_for_service_added(sub_ref, svc_name, svc_type)
+
+      assert {:ok, %Service{} = resolved} =
+               Zeroconf.resolve_service(zc, instance, timeout: @resolve_timeout)
+
+      assert resolved.name == svc_name
+      assert resolved.type == svc_type
+      assert resolved.domain == "local"
+      assert resolved.port == 4321
+      assert resolved.interface_index == if_idx
+      assert is_binary(resolved.host) and String.ends_with?(resolved.host, ".local")
+      assert normalize_txt(resolved.txt) == Enum.sort(expected_txt)
+
+      assert [ip] = Enum.take(resolved.addresses, 1)
+      assert valid_ip?(ip)
+
+      assert :ok = Zeroconf.cancel(zc, sub_ref)
+      assert :ok = Zeroconf.cancel(zc, browse_ref)
+      assert :ok = Zeroconf.cancel(zc, reg_ref)
+    end
+
+    test "updates service TXT in place and reflects the update in resolve_service/3 and query_record/4" do
+      zc = start_zeroconf(backend: Zeroconf.Avahi)
+      token = unique_token()
+      svc_name = "zc-txt-#{token}"
+      svc_type = unique_service_type(token)
+
+      assert {:ok, reg_ref, %Service{}} =
+               Zeroconf.register_service(zc,
+                 name: svc_name,
+                 type: svc_type,
+                 port: 4322,
+                 txt: [{"version", "1"}, "initial"]
+               )
+
+      assert {:ok, browse_ref} = Zeroconf.browse_services(zc, svc_type)
+      instance = wait_for_service_added(browse_ref, svc_name, svc_type)
+      assert :ok = Zeroconf.cancel(zc, browse_ref)
+
+      updated_txt = [{"version", "2"}, "updated"]
+      assert :ok = Zeroconf.update_service_txt(zc, reg_ref, updated_txt)
+
+      eventually(fn ->
+        case Zeroconf.resolve_service(zc, instance, timeout: @resolve_timeout) do
+          {:ok, %Service{txt: txt}} -> normalize_txt(txt) == Enum.sort(updated_txt)
+          _other -> false
+        end
+      end)
+
+      fqdn = "#{svc_name}.#{svc_type}.local"
+
+      eventually(fn ->
+        zc
+        |> Zeroconf.query_record(fqdn, :txt, timeout: 1_500)
+        |> Enum.any?(fn %Record{rdata: rdata} ->
+          case Txt.decode(rdata) do
+            {:ok, entries} -> normalize_txt(entries) == Enum.sort(updated_txt)
+            {:error, _} -> false
+          end
+        end)
+      end)
+
+      assert :ok = Zeroconf.cancel(zc, reg_ref)
+    end
+
+    test "registers .local host aliases with AVAHI_PUBLISH_NO_REVERSE and resolves them to IP tuples" do
+      zc = start_zeroconf(backend: Zeroconf.Avahi)
+      token = unique_token()
+      static_alias = "zc-alias-#{token}.local"
+      static_ip = {192, 0, 2, 42}
+
+      assert {:ok, alias_ref} = Zeroconf.register_alias(zc, static_alias, static_ip)
+
+      assert [^static_ip] =
+               zc
+               |> Zeroconf.resolve_host(static_alias, timeout: @resolve_timeout, family: :inet)
+               |> Enum.take(1)
+
+      # Also alias the daemon's own active local IP to verify AVAHI_PUBLISH_NO_REVERSE:
+      # without NO_REVERSE, Avahi would reject this due to reverse PTR collision or
+      # overwrite the host's reverse PTR entry.
+      {host_name, host_ip} = discover_local_host_ip(zc, token)
+      host_alias = "zc-host-alias-#{token}.local"
+
+      assert {:ok, host_alias_ref} = Zeroconf.register_alias(zc, host_alias, host_ip)
+
+      assert [^host_ip] =
+               zc
+               |> Zeroconf.resolve_host(host_alias, timeout: @resolve_timeout)
+               |> Enum.take(1)
+
+      assert {:ok, reversed_host} =
+               Zeroconf.resolve_address(zc, host_ip, timeout: @resolve_timeout)
+
+      assert matches_host?(reversed_host, host_name)
+      refute String.downcase(reversed_host) == String.downcase(host_alias)
+
+      assert :ok = Zeroconf.cancel(zc, host_alias_ref)
+      assert :ok = Zeroconf.cancel(zc, alias_ref)
+    end
+
+    test "returns {:error, :collision} when auto_rename: false and renames when auto_rename: true" do
+      zc = start_zeroconf(backend: Zeroconf.Avahi)
+      token = unique_token()
+      svc_name = "zc-collide-#{token}"
+      svc_type = unique_service_type(token)
+
+      assert {:ok, ref1, %Service{name: ^svc_name}} =
+               Zeroconf.register_service(zc,
+                 name: svc_name,
+                 type: svc_type,
+                 port: 4323
+               )
+
+      assert {:error, :collision} =
+               Zeroconf.register_service(zc,
+                 name: svc_name,
+                 type: svc_type,
+                 port: 4324,
+                 auto_rename: false
+               )
+
+      assert {:ok, ref2, %Service{name: renamed_name}} =
+               Zeroconf.register_service(zc,
+                 name: svc_name,
+                 type: svc_type,
+                 port: 4324,
+                 auto_rename: true
+               )
+
+      assert renamed_name != svc_name
+      assert String.starts_with?(renamed_name, svc_name)
+
+      assert :ok = Zeroconf.cancel(zc, ref2)
+      assert :ok = Zeroconf.cancel(zc, ref1)
+    end
+
+    test "browses service types and domains" do
+      zc = start_zeroconf(backend: Zeroconf.Avahi)
+      token = unique_token()
+      svc_name = "zc-types-#{token}"
+      svc_type = unique_service_type(token)
+
+      assert {:ok, reg_ref, %Service{}} =
+               Zeroconf.register_service(zc,
+                 name: svc_name,
+                 type: svc_type,
+                 port: 4325
+               )
+
+      assert {:ok, type_ref} = Zeroconf.browse_service_types(zc, domain: "local")
+      wait_for_service_type_and_all_for_now(type_ref, svc_type)
+
+      assert {:ok, browse_dom_ref} = Zeroconf.browse_domains(zc, type: :browse)
+      wait_for_all_for_now(browse_dom_ref)
+
+      assert {:ok, reg_dom_ref} = Zeroconf.browse_domains(zc, type: :register)
+      wait_for_all_for_now(reg_dom_ref)
+
+      assert :ok = Zeroconf.cancel(zc, reg_dom_ref)
+      assert :ok = Zeroconf.cancel(zc, browse_dom_ref)
+      assert :ok = Zeroconf.cancel(zc, type_ref)
+      assert :ok = Zeroconf.cancel(zc, reg_ref)
+    end
+
+    test "registers, watches, updates, and queries raw DNS records" do
+      zc = start_zeroconf(backend: Zeroconf.Avahi)
+      token = unique_token()
+      rec_name = "zc-raw-#{token}.local"
+      rdata_v1 = <<4, "k=v1">>
+      rdata_v2 = <<4, "k=v2">>
+
+      assert {:ok, watch_ref} = Zeroconf.watch_record(zc, rec_name, :txt)
+
+      record = %Record{
+        name: rec_name,
+        type: :txt,
+        class: :in,
+        rdata: rdata_v1,
+        ttl: 120
+      }
+
+      assert {:ok, rec_ref} = Zeroconf.register_record(zc, record)
+      wait_for_record_added(watch_ref, rec_name, :txt, rdata_v1)
+
+      assert :ok = Zeroconf.update_record(zc, rec_ref, rdata_v2, ttl: 60)
+      wait_for_record_added(watch_ref, rec_name, :txt, rdata_v2)
+
+      assert [%Record{name: ^rec_name, type: :txt, class: :in, rdata: ^rdata_v2}] =
+               zc
+               |> Zeroconf.query_record(rec_name, :txt, timeout: @resolve_timeout)
+               |> Stream.filter(&(&1.rdata == rdata_v2))
+               |> Enum.take(1)
+
+      assert :ok = Zeroconf.cancel(zc, watch_ref)
+      assert :ok = Zeroconf.cancel(zc, rec_ref)
+    end
+
+    test "performs reverse lookup with resolve_address/3 and returns :unsupported for reconfirm_record/2" do
+      zc = start_zeroconf(backend: Zeroconf.Avahi)
+      token = unique_token()
+      {host_name, host_ip} = discover_local_host_ip(zc, token)
+
+      assert {:ok, reversed} = Zeroconf.resolve_address(zc, host_ip, timeout: @resolve_timeout)
+      assert is_binary(reversed) and byte_size(reversed) > 0
+      assert matches_host?(reversed, host_name)
+
+      rec = %Record{name: host_name, type: :a, rdata: <<192, 0, 2, 42>>}
+      assert {:error, %Error{reason: :unsupported}} = Zeroconf.reconfirm_record(zc, rec)
+    end
+
+    test "explicit cancel/2 and owner-process crash both free EntryGroup resources for re-registration" do
+      zc = start_zeroconf(backend: Zeroconf.Avahi)
+      token = unique_token()
+      svc_name = "zc-cleanup-#{token}"
+      svc_type = unique_service_type(token)
+
+      # 1. Explicit cancellation frees the EntryGroup immediately
+      assert {:ok, ref1, %Service{name: ^svc_name}} =
+               Zeroconf.register_service(zc, name: svc_name, type: svc_type, port: 4326)
+
+      # Distinct port avoids RFC 6762 §8.2 identical-record deduplication in avahi-daemon
+      assert {:error, :collision} =
+               Zeroconf.register_service(zc,
+                 name: svc_name,
+                 type: svc_type,
+                 port: 4336,
+                 auto_rename: false
+               )
+
+      assert :ok = Zeroconf.cancel(zc, ref1)
+      assert {:error, :not_found} = Zeroconf.cancel(zc, ref1)
+
+      assert {:ok, ref2, %Service{name: ^svc_name}} =
+               Zeroconf.register_service(zc,
+                 name: svc_name,
+                 type: svc_type,
+                 port: 4336,
+                 auto_rename: false
+               )
+
+      assert :ok = Zeroconf.cancel(zc, ref2)
+
+      # 2. Owner process crash triggers automatic EntryGroup cleanup
+      parent = self()
+
+      owner =
+        spawn(fn ->
+          {:ok, ref, %Service{name: ^svc_name}} =
+            Zeroconf.register_service(zc, name: svc_name, type: svc_type, port: 4327)
+
+          send(parent, {:owner_registered, ref})
+
+          receive do
+            :never -> :ok
+          end
+        end)
+
+      mon_ref = Process.monitor(owner)
+      assert_receive {:owner_registered, _owner_ref}, @receive_timeout
+
+      assert {:error, :collision} =
+               Zeroconf.register_service(zc,
+                 name: svc_name,
+                 type: svc_type,
+                 port: 4337,
+                 auto_rename: false
+               )
+
+      Process.exit(owner, :kill)
+      assert_receive {:DOWN, ^mon_ref, :process, ^owner, :killed}, @receive_timeout
+
+      ref3 =
+        eventually_value(fn ->
+          case Zeroconf.register_service(zc,
+                 name: svc_name,
+                 type: svc_type,
+                 port: 4337,
+                 auto_rename: false
+               ) do
+            {:ok, ref, %Service{name: ^svc_name}} -> {:ok, ref}
+            {:error, :collision} -> :retry
+          end
+        end)
+
+      assert :ok = Zeroconf.cancel(zc, ref3)
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # Helpers
+  # ---------------------------------------------------------------------------
+
+  defp start_zeroconf(opts) do
+    {:ok, zc} = Zeroconf.start_link(opts)
+
+    on_exit(fn ->
+      stop_safely(zc)
+    end)
+
+    zc
+  end
+
+  defp stop_safely(pid) do
+    if Process.alive?(pid) do
+      GenServer.stop(pid, :normal, 5_000)
+    end
+  catch
+    :exit, _reason -> :ok
+  end
+
+  defp unique_token do
+    4 |> :crypto.strong_rand_bytes() |> Base.encode16(case: :lower)
+  end
+
+  # RFC 6335 limits DNS-SD service names to 15 ASCII characters; "_zc" + 8 hex = 10 chars.
+  defp unique_service_type(token), do: "_zc#{token}._tcp"
+
+  defp discover_local_host_ip(zc, token) do
+    svc_name = "zc-host-#{token}"
+    svc_type = unique_service_type(token)
+
+    assert {:ok, reg_ref, %Service{}} =
+             Zeroconf.register_service(zc, name: svc_name, type: svc_type, port: 4328)
+
+    assert {:ok, browse_ref} = Zeroconf.browse_services(zc, svc_type)
+    instance = wait_for_service_added(browse_ref, svc_name, svc_type)
+    assert :ok = Zeroconf.cancel(zc, browse_ref)
+
+    assert {:ok, %Service{host: host} = resolved} =
+             Zeroconf.resolve_service(zc, instance, timeout: @resolve_timeout, family: :inet)
+
+    assert [ip] = Enum.take(resolved.addresses, 1)
+    assert valid_ip?(ip)
+    assert :ok = Zeroconf.cancel(zc, reg_ref)
+
+    {host, ip}
+  end
+
+  defp wait_for_service_and_all_for_now(ref, expected_name, expected_type) do
+    deadline = System.monotonic_time(:millisecond) + @receive_timeout
+    do_wait_for_service_and_all_for_now(ref, expected_name, expected_type, nil, false, deadline)
+  end
+
+  defp do_wait_for_service_and_all_for_now(_ref, _name, _type, %Instance{} = inst, true, _dl) do
+    inst
+  end
+
+  defp do_wait_for_service_and_all_for_now(ref, name, type, found, all_for_now?, deadline) do
+    remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+
+    receive do
+      {:zeroconf, ^ref, {:service_added, %Instance{name: ^name, type: ^type} = instance}} ->
+        do_wait_for_service_and_all_for_now(
+          ref,
+          name,
+          type,
+          found || instance,
+          all_for_now?,
+          deadline
+        )
+
+      {:zeroconf, ^ref, :all_for_now} ->
+        do_wait_for_service_and_all_for_now(ref, name, type, found, true, deadline)
+
+      {:zeroconf, ^ref, {:error, %Error{} = err}} ->
+        flunk("browse_services failed: #{inspect(err)}")
+
+      {:zeroconf, ^ref, _other} ->
+        do_wait_for_service_and_all_for_now(ref, name, type, found, all_for_now?, deadline)
+    after
+      remaining ->
+        flunk(
+          "timed out waiting for service #{name} (#{type}) and :all_for_now " <>
+            "(found=#{inspect(found != nil)}, all_for_now=#{inspect(all_for_now?)})"
+        )
+    end
+  end
+
+  defp wait_for_service_added(ref, expected_name, expected_type) do
+    deadline = System.monotonic_time(:millisecond) + @receive_timeout
+    do_wait_for_service_added(ref, expected_name, expected_type, deadline)
+  end
+
+  defp do_wait_for_service_added(ref, expected_name, expected_type, deadline) do
+    remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+
+    receive do
+      {:zeroconf, ^ref,
+       {:service_added, %Instance{name: ^expected_name, type: ^expected_type} = instance}} ->
+        instance
+
+      {:zeroconf, ^ref, {:error, %Error{} = err}} ->
+        flunk("browse_services failed: #{inspect(err)}")
+
+      {:zeroconf, ^ref, _other} ->
+        do_wait_for_service_added(ref, expected_name, expected_type, deadline)
+    after
+      remaining ->
+        flunk("timed out waiting for service #{expected_name} (#{expected_type})")
+    end
+  end
+
+  defp wait_for_service_type_and_all_for_now(ref, expected_type) do
+    deadline = System.monotonic_time(:millisecond) + @receive_timeout
+    do_wait_for_service_type_and_all_for_now(ref, expected_type, false, false, deadline)
+  end
+
+  defp do_wait_for_service_type_and_all_for_now(_ref, _type, true, true, _deadline), do: :ok
+
+  defp do_wait_for_service_type_and_all_for_now(ref, expected_type, found?, all_for_now?, dl) do
+    remaining = max(dl - System.monotonic_time(:millisecond), 0)
+
+    receive do
+      {:zeroconf, ^ref, {:service_type_added, ^expected_type, "local", if_idx}}
+      when is_integer(if_idx) and if_idx >= 0 ->
+        do_wait_for_service_type_and_all_for_now(ref, expected_type, true, all_for_now?, dl)
+
+      {:zeroconf, ^ref, :all_for_now} ->
+        do_wait_for_service_type_and_all_for_now(ref, expected_type, found?, true, dl)
+
+      {:zeroconf, ^ref, {:error, %Error{} = err}} ->
+        flunk("browse_service_types failed: #{inspect(err)}")
+
+      {:zeroconf, ^ref, _other} ->
+        do_wait_for_service_type_and_all_for_now(ref, expected_type, found?, all_for_now?, dl)
+    after
+      remaining ->
+        flunk(
+          "timed out waiting for service type #{expected_type} and :all_for_now " <>
+            "(found=#{inspect(found?)}, all_for_now=#{inspect(all_for_now?)})"
+        )
+    end
+  end
+
+  defp wait_for_record_added(ref, expected_name, expected_type, expected_rdata) do
+    deadline = System.monotonic_time(:millisecond) + @receive_timeout
+    do_wait_for_record_added(ref, expected_name, expected_type, expected_rdata, deadline)
+  end
+
+  defp do_wait_for_record_added(ref, expected_name, expected_type, expected_rdata, deadline) do
+    remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+
+    receive do
+      {:zeroconf, ^ref,
+       {:record_added,
+        %Record{name: ^expected_name, type: ^expected_type, rdata: ^expected_rdata} = record}} ->
+        record
+
+      {:zeroconf, ^ref, {:error, %Error{} = err}} ->
+        flunk("watch_record failed: #{inspect(err)}")
+
+      {:zeroconf, ^ref, _other} ->
+        do_wait_for_record_added(ref, expected_name, expected_type, expected_rdata, deadline)
+    after
+      remaining ->
+        flunk("timed out waiting for record #{expected_name} #{inspect(expected_type)}")
+    end
+  end
+
+  defp wait_for_all_for_now(ref) do
+    deadline = System.monotonic_time(:millisecond) + @receive_timeout
+    do_wait_for_all_for_now(ref, deadline)
+  end
+
+  defp do_wait_for_all_for_now(ref, deadline) do
+    remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+
+    receive do
+      {:zeroconf, ^ref, :all_for_now} ->
+        :ok
+
+      {:zeroconf, ^ref, {:error, %Error{} = err}} ->
+        flunk("browser failed before :all_for_now: #{inspect(err)}")
+
+      {:zeroconf, ^ref, _other} ->
+        do_wait_for_all_for_now(ref, deadline)
+    after
+      remaining ->
+        flunk("timed out waiting for :all_for_now")
+    end
+  end
+
+  defp normalize_txt(entries) do
+    entries
+    |> Enum.reject(&match?({"org.freedesktop.Avahi.cookie", _}, &1))
+    |> Enum.sort()
+  end
+
+  defp matches_host?(reversed, host_name) do
+    rev = String.downcase(reversed)
+    fqdn = String.downcase(host_name)
+    bare = String.trim_trailing(fqdn, ".local")
+    rev == fqdn or rev == bare
+  end
+
+  defp valid_ip?({a, b, c, d})
+       when a in 0..255 and b in 0..255 and c in 0..255 and d in 0..255,
+       do: true
+
+  defp valid_ip?({a, b, c, d, e, f, g, h})
+       when a in 0..65_535 and b in 0..65_535 and c in 0..65_535 and d in 0..65_535 and
+              e in 0..65_535 and f in 0..65_535 and g in 0..65_535 and h in 0..65_535,
+       do: true
+
+  defp valid_ip?(_other), do: false
+
+  defp eventually(pred, attempts \\ 30)
+  defp eventually(_pred, 0), do: flunk("condition not met in time")
+
+  defp eventually(pred, attempts) do
+    if pred.() do
+      :ok
+    else
+      Process.sleep(100)
+      eventually(pred, attempts - 1)
+    end
+  end
+
+  defp eventually_value(fun, attempts \\ 30)
+  defp eventually_value(_fun, 0), do: flunk("condition not met in time")
+
+  defp eventually_value(fun, attempts) do
+    case fun.() do
+      {:ok, value} ->
+        value
+
+      :retry ->
+        Process.sleep(100)
+        eventually_value(fun, attempts - 1)
+    end
+  end
+end

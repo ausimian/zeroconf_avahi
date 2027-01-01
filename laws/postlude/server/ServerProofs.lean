@@ -42,11 +42,13 @@ def serverStruct
     (dbus conn sink connected? handles by_match_ref handle_order : Term) : Term :=
   .map [
     (.atom "__struct__", .atom "Elixir.Zeroconf.Avahi.Server"),
+    (.atom "by_path", .map []),
     (.atom "call_timeout", .integer 5000),
     (.atom "max_retries", .integer 5),
     (.atom "name_owner_match", .atom "nil"),
     (.atom "next_id", .integer 1),
     (.atom "server_state_match", .atom "nil"),
+    (.atom "service_resolver_match", .atom "nil"),
     (.atom "dbus", dbus),
     (.atom "conn", conn),
     (.atom "sink", sink),
