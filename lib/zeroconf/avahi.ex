@@ -391,7 +391,7 @@ defmodule Zeroconf.Avahi do
 
     case safe_call(fn -> Server.resolve_service_meta(state.server, params, gen_timeout) end) do
       {:ok, found} ->
-        case Txt.decode_entries(found.txt) do
+        case found.txt |> normalize_found_txt() |> Txt.decode_entries() do
           {:ok, txt} ->
             service = %Service{
               name: found.name,
@@ -676,6 +676,12 @@ defmodule Zeroconf.Avahi do
 
   defp empty_to_nil(""), do: nil
   defp empty_to_nil(value), do: value
+
+  # Avahi stores TXT records in AvahiStringList in reverse order (appending
+  # prepends to the linked list), and ServiceResolver.Found serializes that list
+  # head-to-tail via avahi_dbus_append_string_list. Reverse the Found payload at
+  # the adapter boundary to restore DNS TXT wire order.
+  defp normalize_found_txt(entries) when is_list(entries), do: Enum.reverse(entries)
 
   defp to_error(%Error{} = err), do: err
   defp to_error(:collision), do: Error.new(:collision)

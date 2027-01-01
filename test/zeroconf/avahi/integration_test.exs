@@ -49,7 +49,7 @@ defmodule Zeroconf.Avahi.IntegrationTest do
       token = unique_token()
       svc_name = "zc-pub-#{token}"
       svc_type = unique_service_type(token)
-      expected_txt = [{"version", "1"}, "tls"]
+      expected_txt = ["first", "flag", {"empty", ""}, {"bin", <<0, 1, 255>>}, {"version", "1"}]
 
       assert {:ok, reg_ref,
               %Service{name: ^svc_name, type: ^svc_type, domain: "local", port: 4321}} =
@@ -87,7 +87,11 @@ defmodule Zeroconf.Avahi.IntegrationTest do
       assert resolved.port == 4321
       assert resolved.interface_index == if_idx
       assert is_binary(resolved.host) and String.ends_with?(resolved.host, ".local")
-      assert normalize_txt(resolved.txt) == Enum.sort(expected_txt)
+      assert strip_avahi_cookie(resolved.txt) == expected_txt
+
+      fqdn = "#{svc_name}.#{svc_type}.local"
+      raw_txt = wait_for_raw_txt(zc, fqdn, expected_txt)
+      assert strip_avahi_cookie(resolved.txt) == raw_txt
 
       assert [ip] = Enum.take(resolved.addresses, 1)
       assert valid_ip?(ip)
@@ -103,40 +107,38 @@ defmodule Zeroconf.Avahi.IntegrationTest do
       svc_name = "zc-txt-#{token}"
       svc_type = unique_service_type(token)
 
+      initial_txt = ["first", "initial", {"empty", ""}, {"bin", <<0, 1, 255>>}, {"version", "1"}]
+
       assert {:ok, reg_ref, %Service{}} =
                Zeroconf.register_service(zc,
                  name: svc_name,
                  type: svc_type,
                  port: 4322,
-                 txt: [{"version", "1"}, "initial"]
+                 txt: initial_txt
                )
 
       assert {:ok, browse_ref} = Zeroconf.browse_services(zc, svc_type)
       instance = wait_for_service_added(browse_ref, svc_name, svc_type)
       assert :ok = Zeroconf.cancel(zc, browse_ref)
 
-      updated_txt = [{"version", "2"}, "updated"]
-      assert :ok = Zeroconf.update_service_txt(zc, reg_ref, updated_txt)
-
-      eventually(fn ->
-        case Zeroconf.resolve_service(zc, instance, timeout: @resolve_timeout) do
-          {:ok, %Service{txt: txt}} -> normalize_txt(txt) == Enum.sort(updated_txt)
-          _other -> false
-        end
-      end)
-
       fqdn = "#{svc_name}.#{svc_type}.local"
 
-      eventually(fn ->
-        zc
-        |> Zeroconf.query_record(fqdn, :txt, timeout: 1_500)
-        |> Enum.any?(fn %Record{rdata: rdata} ->
-          case Txt.decode(rdata) do
-            {:ok, entries} -> normalize_txt(entries) == Enum.sort(updated_txt)
-            {:error, _} -> false
-          end
-        end)
-      end)
+      assert {:ok, %Service{txt: initial_resolved}} =
+               Zeroconf.resolve_service(zc, instance, timeout: @resolve_timeout)
+
+      initial_raw_txt = wait_for_raw_txt(zc, fqdn, initial_txt)
+      assert strip_avahi_cookie(initial_resolved) == initial_raw_txt
+      assert initial_raw_txt == initial_txt
+
+      updated_txt = [{"version", "2"}, {"bin", <<255, 0, 42>>}, {"empty", ""}, "updated", "last"]
+      assert :ok = Zeroconf.update_service_txt(zc, reg_ref, updated_txt)
+
+      updated_resolved =
+        eventually_value(fn -> resolve_matching_txt(zc, instance, updated_txt) end)
+
+      updated_raw_txt = wait_for_raw_txt(zc, fqdn, updated_txt)
+      assert strip_avahi_cookie(updated_resolved) == updated_raw_txt
+      assert updated_raw_txt == updated_txt
 
       assert :ok = Zeroconf.cancel(zc, reg_ref)
     end
@@ -669,10 +671,36 @@ defmodule Zeroconf.Avahi.IntegrationTest do
     end
   end
 
-  defp normalize_txt(entries) do
-    entries
-    |> Enum.reject(&match?({"org.freedesktop.Avahi.cookie", _}, &1))
-    |> Enum.sort()
+  defp resolve_matching_txt(zc, instance, expected_txt) do
+    with {:ok, %Service{txt: txt}} <-
+           Zeroconf.resolve_service(zc, instance, timeout: @resolve_timeout),
+         true <- strip_avahi_cookie(txt) == expected_txt do
+      {:ok, txt}
+    else
+      _other -> :retry
+    end
+  end
+
+  defp wait_for_raw_txt(zc, fqdn, expected_txt) do
+    eventually_value(fn ->
+      zc
+      |> Zeroconf.query_record(fqdn, :txt, timeout: 1_500)
+      |> Enum.find_value(:retry, &decode_matching_txt(&1, expected_txt))
+    end)
+  end
+
+  defp decode_matching_txt(%Record{rdata: rdata}, expected_txt) do
+    with {:ok, entries} <- Txt.decode(rdata),
+         stripped = strip_avahi_cookie(entries),
+         true <- stripped == expected_txt do
+      {:ok, stripped}
+    else
+      _other -> nil
+    end
+  end
+
+  defp strip_avahi_cookie(entries) do
+    Enum.reject(entries, &match?({"org.freedesktop.Avahi.cookie", _}, &1))
   end
 
   defp matches_host?(reversed, host_name) do
@@ -692,18 +720,6 @@ defmodule Zeroconf.Avahi.IntegrationTest do
        do: true
 
   defp valid_ip?(_other), do: false
-
-  defp eventually(pred, attempts \\ 30)
-  defp eventually(_pred, 0), do: flunk("condition not met in time")
-
-  defp eventually(pred, attempts) do
-    if pred.() do
-      :ok
-    else
-      Process.sleep(100)
-      eventually(pred, attempts - 1)
-    end
-  end
 
   defp eventually_value(fun, attempts \\ 30)
   defp eventually_value(_fun, 0), do: flunk("condition not met in time")

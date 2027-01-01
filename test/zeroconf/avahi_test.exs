@@ -235,7 +235,8 @@ defmodule Zeroconf.AvahiTest do
                       0,
                       "",
                       8080,
-                      [~c"version=1", ~c"tls"],
+                      # Avahi emits ServiceResolver.Found TXT entries in reverse wire order.
+                      [~c"tls", ~c"version=1"],
                       4
                     ]}
                  ]}
@@ -262,6 +263,53 @@ defmodule Zeroconf.AvahiTest do
       # Enum.take(1) returns the first IP tuple and cancels the HostNameResolver immediately
       assert [{192, 168, 1, 50}] = Enum.take(svc.addresses, 1)
       assert FakeDBus.active_objects(bus) == %{}
+    end
+
+    test "resolve_service restores TXT entry order from reversed Avahi Found payloads" do
+      cases = [
+        {[], []},
+        {["first", "second", "third"], [~c"third", ~c"second", ~c"first"]},
+        {["flag", {"empty", ""}, {"bin", <<0, 1, 255>>}, {"alpha", "1"}],
+         [~c"alpha=1", [?b, ?i, ?n, ?=, 0, 1, 255], ~c"empty=", ~c"flag"]}
+      ]
+
+      inst = %Instance{name: "Ordered", type: "_http._tcp", domain: "local", interface_index: 2}
+
+      for {expected_txt, avahi_found_txt} <- cases do
+        {bus, zc} =
+          start_zeroconf(
+            bus_opts: [
+              scripts: %{
+                {:on_start, Messages.service_resolver_interface()} => [
+                  {:signals,
+                   [
+                     {"Found",
+                      [
+                        2,
+                        0,
+                        "Ordered",
+                        "_http._tcp",
+                        "local",
+                        "ordered.local",
+                        0,
+                        "",
+                        8080,
+                        avahi_found_txt,
+                        4
+                      ]}
+                   ]}
+                ]
+              }
+            ]
+          )
+
+        assert {:ok, %Service{txt: ^expected_txt}} =
+                 Zeroconf.resolve_service(zc, inst, timeout: 100)
+
+        assert FakeDBus.active_objects(bus) == %{}
+        GenServer.stop(zc)
+        GenServer.stop(bus)
+      end
     end
 
     test "resolve_host collects IPv4/IPv6 tuples and returns [] on timeout" do
