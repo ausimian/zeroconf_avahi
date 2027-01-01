@@ -27,22 +27,22 @@ Linux System D-Bus (`org.freedesktop.Avahi.Server2`) using `rebus`.
 
 ---
 
-## Phase 2 — Layer 1 (Flags, D-Bus Codecs & `EntryGroup` Machine)
+## Phase 2 — Layer 1 (Flags, D-Bus Codecs & `EntryGroup` Machine) (Complete)
 
-1. `Zeroconf.Avahi.Codec.Flags` — `AVAHI_PUBLISH_*`, `AVAHI_LOOKUP_*`,
-   `AVAHI_PROTO_*`, `AVAHI_IF_UNSPEC`.
-2. `Zeroconf.Avahi.Codec.Messages` — builders/parsers for
-   `org.freedesktop.Avahi.Server2` (`EntryGroupNew`, `*Prepare`,
-   `GetAlternativeServiceName`, `ResolveAddress`), `EntryGroup` (`AddService`,
-   `AddServiceSubtype`, `UpdateServiceTxt`, `AddAddress` with
-   `AVAHI_PUBLISH_NO_REVERSE`, `AddRecord`, `Commit`, `Reset`, `Free`,
-   `StateChanged`), and browsers/resolvers (`Start`, `Free`, `ItemNew`,
-   `ItemRemove`, `AllForNow`, `Found`, `Failure`).
-3. `Zeroconf.Avahi.Machine.EntryGroup` — pure state machine covering
-   registration, `auto_rename: false` collision errors, bounded
-   `auto_rename: true` retries, in-place TXT/record updates, and cancellation.
-4. ExUnit tests + Lynx `pure` laws (`codec_laws_test.exs`,
-   `entry_group_laws_test.exs`).
+- [x] `Zeroconf.Avahi.Codec.Flags` — `AVAHI_PUBLISH_*`, `AVAHI_LOOKUP_*`,
+      `AVAHI_PROTO_*`, `AVAHI_IF_UNSPEC`.
+- [x] `Zeroconf.Avahi.Codec.Messages` — builders/parsers for
+      `org.freedesktop.Avahi.Server2` (`EntryGroupNew`, `*Prepare`,
+      `GetAlternativeServiceName`, `ResolveAddress`), `EntryGroup` (`AddService`,
+      `AddServiceSubtype`, `UpdateServiceTxt`, `AddAddress` with
+      `AVAHI_PUBLISH_NO_REVERSE`, `AddRecord`, `Commit`, `Reset`, `Free`,
+      `StateChanged`), and browsers/resolvers (`Start`, `Free`, `ItemNew`,
+      `ItemRemove`, `AllForNow`, `Found`, `Failure`).
+- [x] `Zeroconf.Avahi.Machine.EntryGroup` — pure state machine covering
+      registration, `auto_rename: false` collision errors, bounded
+      `auto_rename: true` retries, in-place TXT/record updates, and cancellation.
+- [x] ExUnit tests + Lynx `pure` laws (`codec_laws_test.exs`,
+      `entry_group_laws_test.exs`).
 
 ---
 

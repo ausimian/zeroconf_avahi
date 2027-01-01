@@ -1,0 +1,22 @@
+name = "ZeroconfAvahiMessages"
+defaultTargets = ["MessagesProofs"]
+
+[[require]]
+name = "Lynx"
+path = "../../../deps/lynx/Lean"
+
+[[lean_lib]]
+name = "Erlang"
+srcDir = "../../../tmp/Zeroconf.Avahi.CodecLawsTest/laws-Codec.Messages"
+leanOptions = { linter.unusedVariables = false }
+globs = ["Erlang.+"]
+
+[[lean_lib]]
+name = "Elixir"
+srcDir = "../../../tmp/Zeroconf.Avahi.CodecLawsTest/laws-Codec.Messages"
+leanOptions = { linter.unusedVariables = false }
+globs = ["Elixir.+"]
+
+[[lean_lib]]
+name = "MessagesProofs"
+roots = ["MessagesProofs"]
