@@ -18,5 +18,5 @@
   "nimble_parsec": {:hex, :nimble_parsec, "1.4.2", "8efba0122db06df95bfaa78f791344a89352ba04baedd3849593bfce4d0dc1c6", [:mix], [], "hexpm", "4b21398942dda052b403bbe1da991ccd03a053668d147d53fb8c4e0efe09c973"},
   "rebus": {:hex, :rebus, "0.4.0", "dc0005f455fab1f53b834787b9d98145bd6f457f73fda808d2d738272f9f0eb2", [:make, :mix], [{:cc_precompiler, "~> 0.1", [hex: :cc_precompiler, repo: "hexpm", optional: false]}, {:elixir_make, "~> 0.9", [hex: :elixir_make, repo: "hexpm", optional: false]}, {:fine, "~> 0.1", [hex: :fine, repo: "hexpm", optional: false]}, {:typedstruct, "~> 0.5.0", [hex: :typedstruct, repo: "hexpm", optional: false]}], "hexpm", "c954c79ee88e283c0a2d344e2ac41da7ac9b4b818729319e47fe555bb44b9acc"},
   "typedstruct": {:hex, :typedstruct, "0.5.5", "d1c1a1ecb16e6d34b2bb00486393e15f6a54600cec7ddfe423e4de6d80612ec7", [:make, :mix], [], "hexpm", "6845914eedf3ace1300328759964980b0ad58b0f572467e022a3b83e1fe8fea5"},
-  "zeroconf": {:git, "https://github.com/ausimian/zeroconf.git", "4afcbd83d1b6f6a8ee5b15bf8065beb0fec76f10", []},
+  "zeroconf": {:git, "https://github.com/ausimian/zeroconf.git", "06ab381916569ee942f261f5e365e831bf177122", []},
 }

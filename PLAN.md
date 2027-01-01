@@ -46,16 +46,16 @@ Linux System D-Bus (`org.freedesktop.Avahi.Server2`) using `rebus`.
 
 ---
 
-## Phase 3 — Layer 2 & Layer 3 (`Server`, `Rebus` Adapter & Backend Facade)
+## Phase 3 — Layer 2 & Layer 3 (`Server`, `Rebus` Adapter & Backend Facade) (Complete)
 
-1. `Zeroconf.Avahi.DBus` behaviour seam + `Zeroconf.Avahi.DBus.Rebus` adapter
-   connecting to `:system` bus via `Rebus`.
-2. `Zeroconf.Avahi.Server` coordinating `Server2` `*Prepare` → match rule →
-   `Start()`, one `EntryGroup` per independent registration, and address
-   streaming for `watch_host` / `resolve_service_meta`.
-3. `Zeroconf.Avahi` implementing `@behaviour Zeroconf.Backend`.
-4. Unit tests with fake D-Bus transport + Lynx `server_law` suite
-   (`server_laws_test.exs`, `layer_dependencies_laws_test.exs`).
+- [x] `Zeroconf.Avahi.DBus` behaviour seam + `Zeroconf.Avahi.DBus.Rebus` adapter
+      connecting to `:system` bus via `Rebus`.
+- [x] `Zeroconf.Avahi.Server` coordinating `Server2` `*Prepare` → match rule →
+      `Start()`, one `EntryGroup` per independent registration, and address
+      streaming for `watch_host` / `resolve_service_meta`.
+- [x] `Zeroconf.Avahi` implementing `@behaviour Zeroconf.Backend`.
+- [x] Unit tests with fake D-Bus transport + Lynx `server_law` suite
+      (`server_laws_test.exs`, `layer_dependencies_laws_test.exs`).
 
 ---
 
