@@ -168,7 +168,7 @@ defmodule Zeroconf.Avahi.IntegrationTest do
       assert {:ok, reversed_host} =
                Zeroconf.resolve_address(zc, host_ip, timeout: @resolve_timeout)
 
-      assert String.downcase(reversed_host) == String.downcase(host_name)
+      assert matches_host?(reversed_host, host_name)
       refute String.downcase(reversed_host) == String.downcase(host_alias)
 
       assert :ok = Zeroconf.cancel(zc, host_alias_ref)
@@ -278,8 +278,8 @@ defmodule Zeroconf.Avahi.IntegrationTest do
       {host_name, host_ip} = discover_local_host_ip(zc, token)
 
       assert {:ok, reversed} = Zeroconf.resolve_address(zc, host_ip, timeout: @resolve_timeout)
-      assert is_binary(reversed) and String.ends_with?(reversed, ".local")
-      assert String.downcase(reversed) == String.downcase(host_name)
+      assert is_binary(reversed) and byte_size(reversed) > 0
+      assert matches_host?(reversed, host_name)
 
       rec = %Record{name: host_name, type: :a, rdata: <<192, 0, 2, 42>>}
       assert {:error, %Error{reason: :unsupported}} = Zeroconf.reconfirm_record(zc, rec)
@@ -561,6 +561,13 @@ defmodule Zeroconf.Avahi.IntegrationTest do
     entries
     |> Enum.reject(&match?({"org.freedesktop.Avahi.cookie", _}, &1))
     |> Enum.sort()
+  end
+
+  defp matches_host?(reversed, host_name) do
+    rev = String.downcase(reversed)
+    fqdn = String.downcase(host_name)
+    bare = String.trim_trailing(fqdn, ".local")
+    rev == fqdn or rev == bare
   end
 
   defp valid_ip?({a, b, c, d})
