@@ -14,8 +14,7 @@ defmodule ZeroconfAvahi.MixProject do
       boundary: [default: [check: [aliases: true]]],
       consolidate_protocols: Mix.env() != :test,
       start_permanent: Mix.env() == :prod,
-      description:
-        "Linux Avahi D-Bus backend for Zeroconf over System D-Bus via Rebus, backed by Lean 4 formal proofs via Lynx.",
+      description: "Linux Avahi D-Bus backend for Zeroconf over System D-Bus via Rebus.",
       source_url: @source_url,
       homepage_url: @source_url,
       package: package(),
