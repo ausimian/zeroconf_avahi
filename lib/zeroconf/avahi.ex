@@ -16,6 +16,32 @@ defmodule Zeroconf.Avahi do
     * `:max_retries` — `auto_rename: true` collision retry cap (default `5`).
     * `:watch_daemon` — watch `Server2.StateChanged` and `NameOwnerChanged` for
       `org.freedesktop.Avahi` (default `true`).
+
+  ## Reverse Lookup Policy (`resolve_address/3`)
+
+  `resolve_address/3` mirrors `zeroconf_bonjour`'s reverse-lookup flag policy
+  when calling `org.freedesktop.Avahi.Server2.ResolveAddress`:
+
+    * **Ordinary LAN and global addresses** (any IPv4 or IPv6 address outside
+      loopback and link-local ranges) set
+      `Flags.lookup_flags(use_multicast: true)` (`AVAHI_LOOKUP_USE_MULTICAST = 2`).
+      This ensures reverse lookups resolve via mDNS instead of being shadowed by
+      a conflicting unicast PTR when `enable-wide-area=yes` (for example,
+      Docker's embedded DNS on a user-defined bridge network).
+    * **Loopback** (`127.0.0.0/8`, `::1`) and **link-local**
+      (`169.254.0.0/16`, `fe80::/10`) addresses pass `flags = 0`, matching
+      `zeroconf_bonjour`'s RFC 6762 §3 exception (where `mDNSResponder` resolves
+      those zones locally or over mDNS, and `fe80::1` on `lo0` requires
+      `flags = 0`).
+
+  > #### Note on `avahi-daemon` with `enable-wide-area=yes`
+  >
+  > Unlike macOS `mDNSResponder`, `avahi-daemon` with `enable-wide-area=yes`
+  > still consults wide-area unicast DNS for `flags = 0` reverse queries even
+  > on loopback (`127.0.0.1`, `::1`, returning e.g. `"localhost"` with
+  > `AVAHI_LOOKUP_RESULT_WIDE_AREA`) and unassigned link-local addresses. With
+  > `enable-wide-area=no`, both `flags = 0` and `flags = 2` resolve loopback via
+  > mDNS.
   """
 
   @behaviour Zeroconf.Backend
@@ -394,7 +420,7 @@ defmodule Zeroconf.Avahi do
       interface: Flags.interface_from_index(if_idx),
       protocol: Flags.proto_unspec(),
       address: format_ip(ip),
-      flags: 0,
+      flags: reverse_lookup_flags(ip),
       timeout: timeout
     }
 
@@ -597,6 +623,17 @@ defmodule Zeroconf.Avahi do
   defp validate_avahi_ttl(ttl), do: {:error, {:invalid_option, {:ttl, ttl}}}
 
   defp format_ip(ip), do: ip |> :inet.ntoa() |> List.to_string()
+
+  # Mirror zeroconf_bonjour's reverse-lookup policy: pass flags = 0 for
+  # loopback (127.0.0.0/8, ::1) and link-local (169.254.0.0/16, fe80::/10), and
+  # force AVAHI_LOOKUP_USE_MULTICAST (2) for ordinary LAN/global addresses so
+  # mDNS takes precedence over conflicting unicast PTRs when wide-area DNS is
+  # enabled.
+  defp reverse_lookup_flags({127, _, _, _}), do: 0
+  defp reverse_lookup_flags({169, 254, _, _}), do: 0
+  defp reverse_lookup_flags({0, 0, 0, 0, 0, 0, 0, 1}), do: 0
+  defp reverse_lookup_flags({h1, _, _, _, _, _, _, _}) when h1 in 0xFE80..0xFEBF, do: 0
+  defp reverse_lookup_flags(_ip), do: Flags.lookup_flags(use_multicast: true)
 
   defp parse_ip(addr) when is_binary(addr) do
     case :inet.parse_strict_address(String.to_charlist(addr)) do

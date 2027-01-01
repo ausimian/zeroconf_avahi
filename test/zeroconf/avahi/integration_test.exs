@@ -3,6 +3,8 @@ defmodule Zeroconf.Avahi.IntegrationTest do
 
   @moduletag :avahi
 
+  alias Zeroconf.Avahi.Codec.{Flags, Messages}
+  alias Zeroconf.Avahi.DBus.Rebus, as: RebusTransport
   alias Zeroconf.Codec.Txt
   alias Zeroconf.{Error, Instance, Record, Service}
 
@@ -285,6 +287,53 @@ defmodule Zeroconf.Avahi.IntegrationTest do
       assert {:error, %Error{reason: :unsupported}} = Zeroconf.reconfirm_record(zc, rec)
     end
 
+    test "prefers mDNS PTR over wide-area unicast PTR on LAN addresses and keeps flags = 0 for loopback" do
+      zc = start_zeroconf(backend: Zeroconf.Avahi)
+      token = unique_token()
+      {host_name, host_ip} = discover_local_host_ip(zc, token)
+      mc_flag = Flags.lookup_flags(use_multicast: true)
+
+      # Verify ordinary LAN IPv4 (and any non-link-local IPv6 address for this host)
+      # resolves to the mDNS hostname even when flags = 0 returns a conflicting
+      # wide-area unicast PTR (e.g., Docker embedded DNS with enable-wide-area=yes).
+      lan_ips =
+        [host_ip | discover_global_ipv6_ips(zc, host_name)]
+        |> Enum.uniq()
+
+      for ip <- lan_ips do
+        assert {:ok, mc_reply} = raw_resolve_address(ip, mc_flag)
+        assert matches_host?(mc_reply.name, host_name)
+
+        result_flags = Flags.decode_lookup_result_flags(mc_reply.flags)
+        assert :multicast in result_flags
+
+        assert {:ok, reversed} = Zeroconf.resolve_address(zc, ip, timeout: @resolve_timeout)
+        assert matches_host?(reversed, host_name)
+
+        case raw_resolve_address(ip, 0) do
+          {:ok, default_reply} ->
+            default_result_flags = Flags.decode_lookup_result_flags(default_reply.flags)
+
+            if :wide_area in default_result_flags and
+                 not matches_host?(default_reply.name, host_name) do
+              refute String.downcase(reversed) == String.downcase(default_reply.name)
+            end
+
+          {:error, _reason} ->
+            :ok
+        end
+      end
+
+      # Loopback IPv4 uses flags = 0; with enable-wide-area=yes Avahi may return
+      # "localhost" via wide-area DNS, while with enable-wide-area=no it returns
+      # the local mDNS hostname.
+      assert {:ok, loopback} =
+               Zeroconf.resolve_address(zc, {127, 0, 0, 1}, timeout: @resolve_timeout)
+
+      assert matches_host?(loopback, host_name) or
+               String.downcase(loopback) in ["localhost", "localhost.localdomain"]
+    end
+
     test "explicit cancel/2 and owner-process crash both free EntryGroup resources for re-registration" do
       zc = start_zeroconf(backend: Zeroconf.Avahi)
       token = unique_token()
@@ -411,6 +460,31 @@ defmodule Zeroconf.Avahi.IntegrationTest do
     assert :ok = Zeroconf.cancel(zc, reg_ref)
 
     {host, ip}
+  end
+
+  defp discover_global_ipv6_ips(zc, host_name) do
+    zc
+    |> Zeroconf.resolve_host(host_name, timeout: @resolve_timeout, family: :inet6)
+    |> Enum.filter(fn
+      {0, 0, 0, 0, 0, 0, 0, 1} -> false
+      {h1, _, _, _, _, _, _, _} when h1 in 0xFE80..0xFEBF -> false
+      {_, _, _, _, _, _, _, _} -> true
+      _other -> false
+    end)
+  end
+
+  defp raw_resolve_address(ip, flags) do
+    {:ok, conn} = RebusTransport.connect()
+    addr = ip |> :inet.ntoa() |> List.to_string()
+    call = Messages.resolve_address(Flags.if_unspec(), Flags.proto_unspec(), addr, flags)
+
+    try do
+      with {:ok, body} <- RebusTransport.call(conn, call, @resolve_timeout) do
+        Messages.decode_resolve_address_reply(body)
+      end
+    after
+      RebusTransport.close(conn)
+    end
   end
 
   defp wait_for_service_and_all_for_now(ref, expected_name, expected_type) do
