@@ -437,12 +437,12 @@ defmodule Zeroconf.Avahi do
   def cancel_pending(token, %__MODULE__{} = state) do
     case Map.pop(state.pending, token) do
       {nil, _pending} ->
-        {:ok, state}
+        {:retired, state}
 
       {_kind, next_pending} ->
         gen_timeout = call_timeout_with_grace(state.call_timeout)
         _ = safe_call(fn -> Server.cancel_pending(state.server, token, gen_timeout) end)
-        {:ok, %{state | pending: next_pending}}
+        {:retired, %{state | pending: next_pending}}
     end
   end
 
