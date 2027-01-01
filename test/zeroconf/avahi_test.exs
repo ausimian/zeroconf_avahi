@@ -290,26 +290,83 @@ defmodule Zeroconf.AvahiTest do
       assert FakeDBus.active_objects(bus) == %{}
     end
 
-    test "resolve_address performs reverse lookup with AVAHI_PROTO_UNSPEC and reconfirm_record returns :unsupported" do
+    test "resolve_address applies multicast flag policy with AVAHI_PROTO_UNSPEC and reconfirm_record returns :unsupported" do
       {bus, zc} = start_zeroconf()
+      mc_flag = Flags.lookup_flags(use_multicast: true)
 
-      assert {:ok, "resolved.local"} = Zeroconf.resolve_address(zc, {192, 168, 1, 50})
-      assert {:ok, "resolved.local"} = Zeroconf.resolve_address(zc, {0xFE80, 0, 0, 0, 0, 0, 0, 1})
+      cases = [
+        # Ordinary LAN and global addresses force AVAHI_LOOKUP_USE_MULTICAST (2)
+        {{192, 168, 1, 50}, "192.168.1.50", mc_flag},
+        {{10, 0, 0, 2}, "10.0.0.2", mc_flag},
+        {{172, 23, 0, 2}, "172.23.0.2", mc_flag},
+        {{0xFD00, 0x0A10, 0, 0, 0, 0, 0, 2}, "fd00:a10::2", mc_flag},
+        {{0x2001, 0x0DB8, 0, 0, 0, 0, 0, 1}, "2001:db8::1", mc_flag},
+        {{0xFE7F, 0, 0, 0, 0, 0, 0, 1}, "fe7f::1", mc_flag},
+        {{0xFEC0, 0, 0, 0, 0, 0, 0, 1}, "fec0::1", mc_flag},
+        # Loopback and link-local exceptions pass flags = 0
+        {{127, 0, 0, 1}, "127.0.0.1", 0},
+        {{127, 5, 6, 7}, "127.5.6.7", 0},
+        {{0, 0, 0, 0, 0, 0, 0, 1}, "::1", 0},
+        {{169, 254, 1, 2}, "169.254.1.2", 0},
+        {{169, 254, 255, 254}, "169.254.255.254", 0},
+        {{0xFE80, 0, 0, 0, 0, 0, 0, 1}, "fe80::1", 0},
+        {{0xFEBF, 0xFFFF, 0, 0, 0, 0, 0, 1}, "febf:ffff::1", 0}
+      ]
+
+      for {ip, _addr, _flags} <- cases do
+        assert {:ok, "resolved.local"} = Zeroconf.resolve_address(zc, ip)
+      end
 
       trace = FakeDBus.trace(bus)
 
-      assert Enum.any?(trace, fn
-               {:call, %{member: "ResolveAddress", args: [-1, -1, "192.168.1.50", 0]}} -> true
-               _ -> false
-             end)
+      for {_ip, addr, expected_flags} <- cases do
+        assert Enum.any?(trace, fn
+                 {:call, %{member: "ResolveAddress", args: [-1, -1, ^addr, ^expected_flags]}} ->
+                   true
 
-      assert Enum.any?(trace, fn
-               {:call, %{member: "ResolveAddress", args: [-1, -1, "fe80::1", 0]}} -> true
-               _ -> false
-             end)
+                 _ ->
+                   false
+               end),
+               "expected ResolveAddress for #{addr} with flags #{expected_flags}"
+      end
 
       rec = %Record{name: "host.local", type: :a, rdata: <<192, 168, 1, 50>>}
       assert {:error, %Error{reason: :unsupported}} = Zeroconf.reconfirm_record(zc, rec)
+    end
+
+    test "resolve_address prefers mDNS PTR over distinct unicast PTR for LAN addresses" do
+      mc_flag = Flags.lookup_flags(use_multicast: true)
+
+      callback = fn %{args: [interface, protocol, address, flags]}, state ->
+        {name, result_flags} =
+          if flags == mc_flag do
+            {"zcreview.local", Flags.lookup_result_multicast()}
+          else
+            {"unicast.example.internal", Flags.lookup_result_wide_area()}
+          end
+
+        {{:ok, [interface, protocol, protocol, address, name, result_flags]}, state}
+      end
+
+      {_bus, zc} =
+        start_zeroconf(bus_opts: [scripts: %{"ResolveAddress" => {:callback, callback}}])
+
+      # Ordinary LAN IPv4/IPv6 request flags = 2 and receive the mDNS PTR.
+      assert {:ok, "zcreview.local"} = Zeroconf.resolve_address(zc, {172, 23, 0, 2})
+
+      assert {:ok, "zcreview.local"} =
+               Zeroconf.resolve_address(zc, {0xFD00, 0x0A10, 0, 0, 0, 0, 0, 2})
+
+      # Loopback and link-local keep flags = 0.
+      assert {:ok, "unicast.example.internal"} = Zeroconf.resolve_address(zc, {127, 0, 0, 1})
+
+      assert {:ok, "unicast.example.internal"} =
+               Zeroconf.resolve_address(zc, {0, 0, 0, 0, 0, 0, 0, 1})
+
+      assert {:ok, "unicast.example.internal"} = Zeroconf.resolve_address(zc, {169, 254, 1, 2})
+
+      assert {:ok, "unicast.example.internal"} =
+               Zeroconf.resolve_address(zc, {0xFE80, 0, 0, 0, 0, 0, 0, 1})
     end
 
     test "watch_record preserves numeric RR types outside Zeroconf.Record.rr_type() atoms (e.g. HINFO=13)" do
