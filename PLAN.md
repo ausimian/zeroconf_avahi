@@ -14,16 +14,16 @@ Linux System D-Bus (`org.freedesktop.Avahi.Server2`) using `rebus`.
 
 ---
 
-## Phase 1 — Mix Project Scaffold
+## Phase 1 — Mix Project Scaffold (Complete)
 
-- Create the Mix project following Cordial conventions:
+- [x] Create the Mix project following Cordial conventions:
   - `mix.exs` depending on `{:zeroconf, github: "ausimian/zeroconf"}` (during
     pre-0.1 development, switching to `{:zeroconf, "~> 0.1"}` upon initial
     publish) and `{:rebus, "~> 0.4"}`.
   - `precommit`, `test.laws`, `laws.ide`, `preferred_envs`, `boundary`, `lynx`,
     `credo --strict`, `dialyxir`, and `ex_doc`.
   - `.formatter.exs`, `.credo.exs`, and `laws/test_helper.exs`.
-- Do not create `RELEASE.md` until after the initial release.
+- [x] Do not create `RELEASE.md` until after the initial release.
 
 ---
 
