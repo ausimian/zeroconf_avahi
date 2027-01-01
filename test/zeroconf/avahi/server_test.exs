@@ -1,0 +1,585 @@
+defmodule Zeroconf.Avahi.ServerTest do
+  use ExUnit.Case, async: true
+
+  import Bitwise, only: [band: 2]
+
+  alias Zeroconf.Avahi.Codec.{Flags, Messages}
+  alias Zeroconf.Avahi.Server
+  alias Zeroconf.Avahi.Test.FakeDBus
+
+  @service_spec %{
+    name: "My App",
+    type: "_http._tcp",
+    port: 4000,
+    domain: "local",
+    txt: [{"version", "1"}, "tls"],
+    subtypes: ["_admin"]
+  }
+
+  defp start_server(opts \\ []) do
+    bus_opts = Keyword.get(opts, :bus_opts, [])
+    {:ok, bus} = FakeDBus.start_link(bus_opts)
+
+    server_opts =
+      opts
+      |> Keyword.drop([:bus_opts])
+      |> Keyword.put(:dbus, FakeDBus)
+      |> Keyword.put(:dbus_opts, bus: bus)
+
+    {:ok, server} = Server.start_link(server_opts)
+    {bus, server}
+  end
+
+  describe "*Prepare -> add_match -> Start() ordering" do
+    test "attaches match rule before calling Start() and never drops initial signals" do
+      initial_item = [2, 0, "Printer", "_ipp._tcp", "local", 4]
+
+      {bus, server} =
+        start_server(
+          bus_opts: [
+            scripts: %{
+              {:on_start, Messages.service_browser_interface()} => [
+                {:signals, [{"ItemNew", initial_item}, {"AllForNow", []}]}
+              ]
+            }
+          ]
+        )
+
+      {:ok, id} = Server.browse_services(server, %{type: "_ipp._tcp", domain: "local"})
+
+      # Initial signals emitted during Start() must arrive in order
+      assert_receive {:avahi_event, ^id, {:item_new, %{name: "Printer", type: "_ipp._tcp"}}}
+      assert_receive {:avahi_event, ^id, :all_for_now}
+
+      refute FakeDBus.state(bus).start_before_match?
+
+      trace = FakeDBus.trace(bus)
+
+      prepare_idx =
+        Enum.find_index(trace, &match?({:call, %{member: "ServiceBrowserPrepare"}}, &1))
+
+      match_idx =
+        Enum.find_index(trace, fn
+          {:add_match, %{interface: "org.freedesktop.Avahi.ServiceBrowser"}} -> true
+          _ -> false
+        end)
+
+      start_idx =
+        Enum.find_index(
+          trace,
+          &match?(
+            {:call, %{member: "Start", interface: "org.freedesktop.Avahi.ServiceBrowser"}},
+            &1
+          )
+        )
+
+      assert is_integer(prepare_idx) and is_integer(match_idx) and is_integer(start_idx)
+      assert prepare_idx < match_idx and match_idx < start_idx
+
+      assert :ok = Server.cancel(server, id)
+      assert {:error, :not_found} = Server.cancel(server, id)
+      assert FakeDBus.active_objects(bus) == %{}
+
+      # Late signals after cancel are dropped
+      FakeDBus.emit_signal(
+        bus,
+        "/Client0/ServiceBrowser1",
+        Messages.service_browser_interface(),
+        "ItemRemove",
+        initial_item
+      )
+
+      refute_receive {:avahi_event, ^id, _}, 50
+      :ok = Server.stop(server)
+      assert FakeDBus.active_matches(bus) == %{}
+    end
+
+    test "frees prepared object when add_match fails" do
+      {bus, server} = start_server(watch_daemon: false)
+      FakeDBus.set_script(bus, :add_match, [{:error, :match_limit}])
+
+      assert {:error, :match_limit} = Server.browse_services(server, %{type: "_http._tcp"})
+      assert FakeDBus.active_objects(bus) == %{}
+      assert FakeDBus.active_matches(bus) == %{}
+
+      trace = FakeDBus.trace(bus)
+      assert Enum.any?(trace, &match?({:call, %{member: "Free"}}, &1))
+      refute Enum.any?(trace, &match?({:call, %{member: "Start"}}, &1))
+      :ok = Server.stop(server)
+    end
+
+    test "removes match rule and frees object when Start() fails" do
+      {bus, server} = start_server(watch_daemon: false)
+
+      FakeDBus.set_script(bus, "Start", [
+        {:reply, {:error, {:dbus_error, {"org.freedesktop.Avahi.Failure", "start failed"}}}}
+      ])
+
+      assert {:error, {:dbus_error, {"org.freedesktop.Avahi.Failure", "start failed"}}} =
+               Server.browse_service_types(server, %{domain: "local"})
+
+      assert FakeDBus.active_objects(bus) == %{}
+      assert FakeDBus.active_matches(bus) == %{}
+
+      trace = FakeDBus.trace(bus)
+      assert Enum.any?(trace, &match?({:remove_match, _}, &1))
+      assert Enum.any?(trace, &match?({:call, %{member: "Free"}}, &1))
+      :ok = Server.stop(server)
+    end
+  end
+
+  describe "EntryGroup publishing, collisions, and updates" do
+    test "uses one independent EntryGroup per registration and updates TXT in place" do
+      {bus, server} = start_server()
+
+      assert {:ok, id1, {:service, %{name: "My App"}}} =
+               Server.register_service(server, @service_spec)
+
+      assert {:ok, id2, {:service, %{name: "Other"}}} =
+               Server.register_service(server, %{@service_spec | name: "Other"})
+
+      assert id1 != id2
+      assert map_size(FakeDBus.active_objects(bus)) == 2
+
+      assert :ok = Server.update_service_txt(server, id1, [{"version", "2"}])
+
+      # Cancelling service 1 leaves service 2 intact
+      assert :ok = Server.cancel(server, id1)
+      assert map_size(FakeDBus.active_objects(bus)) == 1
+
+      # Updating cancelled handle returns :not_found
+      assert {:error, :not_found} = Server.update_service_txt(server, id1, [])
+
+      # Stopping server frees remaining service 2
+      assert :ok = Server.stop(server)
+      assert FakeDBus.active_objects(bus) == %{}
+      assert FakeDBus.active_matches(bus) == %{}
+    end
+
+    test "synchronous CollisionError with auto_rename: false frees and returns :collision" do
+      {bus, server} = start_server()
+
+      FakeDBus.set_script(bus, "AddService", [
+        {:reply, {:error, {:dbus_error, {Messages.collision_error(), "Local name collision"}}}}
+      ])
+
+      assert {:error, :collision} =
+               Server.register_service(server, @service_spec, auto_rename: false)
+
+      assert FakeDBus.active_objects(bus) == %{}
+      :ok = Server.stop(server)
+    end
+
+    test "synchronous CollisionError with auto_rename: true resets, renames, re-adds, and establishes" do
+      {bus, server} = start_server()
+
+      FakeDBus.set_script(bus, "AddService", [
+        {:reply, {:error, {:dbus_error, {Messages.collision_error(), "Local name collision"}}}}
+      ])
+
+      assert {:ok, _id, {:service, %{name: "My App #2"}}} =
+               Server.register_service(server, @service_spec, auto_rename: true)
+
+      trace = FakeDBus.trace(bus)
+      members = for {:call, %{member: m}} <- trace, do: m
+
+      assert "Reset" in members
+      assert "GetAlternativeServiceName" in members
+      assert Enum.count(members, &(&1 == "AddService")) == 2
+      :ok = Server.stop(server)
+    end
+
+    test "async StateChanged(:collision) with auto_rename: true retries and respects max_retries" do
+      {bus, server} = start_server(bus_opts: [auto_establish?: false], max_retries: 2)
+
+      # First two commits collide asynchronously; third establishes
+      FakeDBus.set_script(bus, "Commit", [
+        {:callback,
+         fn %{path: path}, st ->
+           send_state(st, path, Flags.entry_group_collision(), "collision 1")
+           {{:ok, []}, st}
+         end},
+        {:callback,
+         fn %{path: path}, st ->
+           send_state(st, path, Flags.entry_group_collision(), "collision 2")
+           {{:ok, []}, st}
+         end},
+        {:callback,
+         fn %{path: path}, st ->
+           send_state(st, path, Flags.entry_group_established(), "")
+           {{:ok, []}, st}
+         end}
+      ])
+
+      assert {:ok, _id, {:service, %{name: "My App #3"}}} =
+               Server.register_service(server, @service_spec, auto_rename: true)
+
+      # Now exhaust max_retries (2 retries = 3 collisions)
+      FakeDBus.set_script(bus, "Commit", [
+        {:callback,
+         fn %{path: path}, st ->
+           send_state(st, path, Flags.entry_group_collision(), "c1")
+           {{:ok, []}, st}
+         end},
+        {:callback,
+         fn %{path: path}, st ->
+           send_state(st, path, Flags.entry_group_collision(), "c2")
+           {{:ok, []}, st}
+         end},
+        {:callback,
+         fn %{path: path}, st ->
+           send_state(st, path, Flags.entry_group_collision(), "c3")
+           {{:ok, []}, st}
+         end}
+      ])
+
+      assert {:error, :collision} =
+               Server.register_service(server, @service_spec, auto_rename: true)
+
+      assert map_size(FakeDBus.active_objects(bus)) == 1
+      :ok = Server.stop(server)
+    end
+
+    test "register_alias sets AVAHI_PUBLISH_NO_REVERSE and register_record updates with AVAHI_PUBLISH_UPDATE" do
+      {bus, server} = start_server()
+
+      assert {:ok, alias_id, {:alias, %{name: "alias.local"}}} =
+               Server.register_alias(server, %{
+                 name: "alias.local",
+                 address: "192.168.1.50",
+                 interface: 4,
+                 flags: 0
+               })
+
+      assert {:ok, rec_id, {:record, _}} =
+               Server.register_record(server, %{
+                 name: "alias.local",
+                 class: Flags.dns_class_in(),
+                 type: Flags.dns_type_txt(),
+                 ttl: 120,
+                 rdata: <<3, "a=1">>
+               })
+
+      assert :ok = Server.update_record(server, rec_id, <<3, "a=2">>, 60)
+
+      trace = FakeDBus.trace(bus)
+
+      assert Enum.any?(trace, fn
+               {:call,
+                %{member: "AddAddress", args: [4, -1, flags, "alias.local", "192.168.1.50"]}} ->
+                 band(flags, Flags.publish_no_reverse()) == Flags.publish_no_reverse()
+
+               _ ->
+                 false
+             end)
+
+      assert Enum.any?(trace, fn
+               {:call, %{member: "AddRecord", args: [_, _, flags, "alias.local", 1, 16, 60, _]}} ->
+                 band(flags, Flags.publish_update()) == Flags.publish_update()
+
+               _ ->
+                 false
+             end)
+
+      assert :ok = Server.cancel(server, alias_id)
+      assert :ok = Server.cancel(server, rec_id)
+      assert FakeDBus.active_objects(bus) == %{}
+      :ok = Server.stop(server)
+    end
+
+    test "stalled commit times out cleanly under default opts and frees EntryGroup" do
+      {bus, server} = start_server(bus_opts: [auto_establish?: false], call_timeout: 30)
+
+      assert {:error, :timeout} = Server.register_service(server, @service_spec)
+      assert FakeDBus.active_objects(bus) == %{}
+
+      # Only the 2 daemon watches should remain
+      assert map_size(FakeDBus.active_matches(bus)) == 2
+      :ok = Server.stop(server)
+      assert FakeDBus.active_matches(bus) == %{}
+    end
+
+    test "post-establishment EntryGroup failure and collision notify sink and free handle" do
+      {bus, server} = start_server()
+
+      assert {:ok, id1, {:service, _}} = Server.register_service(server, @service_spec)
+
+      assert {:ok, id2, {:alias, _}} =
+               Server.register_alias(server, %{name: "alias.local", address: "192.168.1.50"})
+
+      [path1, path2] = FakeDBus.active_objects(bus) |> Map.keys() |> Enum.sort()
+
+      # Late StateChanged(:failure) on established service
+      FakeDBus.emit_signal(
+        bus,
+        path1,
+        Messages.entry_group_interface(),
+        "StateChanged",
+        [Flags.entry_group_failure(), "daemon failure"]
+      )
+
+      assert_receive {:avahi_event, ^id1, {:error, {:avahi_failure, "daemon failure"}}}
+      refute Map.has_key?(FakeDBus.active_objects(bus), path1)
+
+      # Late StateChanged(:collision) on established alias
+      FakeDBus.emit_signal(
+        bus,
+        path2,
+        Messages.entry_group_interface(),
+        "StateChanged",
+        [Flags.entry_group_collision(), "late conflict"]
+      )
+
+      assert_receive {:avahi_event, ^id2, {:error, :collision}}
+      assert FakeDBus.active_objects(bus) == %{}
+      :ok = Server.stop(server)
+    end
+  end
+
+  describe "option and parameter validation" do
+    test "rejects invalid Server.start_link/1 options without crashing" do
+      {:ok, bus} = FakeDBus.start_link()
+
+      assert {:error, {:invalid_option, {:opts, :bad}}} = Server.start_link(:bad)
+
+      assert {:error, {:invalid_option, {:opts, _}}} =
+               Server.start_link([{:dbus, FakeDBus} | :tail])
+
+      for bad_opts <- [
+            [dbus: nil],
+            [dbus: FakeDBus, dbus_opts: :not_a_list],
+            [dbus: FakeDBus, dbus_opts: [bus: bus], call_timeout: -1],
+            [dbus: FakeDBus, dbus_opts: [bus: bus], max_retries: -1],
+            [dbus: FakeDBus, dbus_opts: [bus: bus], watch_daemon: :yes],
+            [dbus: FakeDBus, dbus_opts: [bus: bus], sink: :not_a_pid]
+          ] do
+        assert {:error, {:invalid_option, _}} = Server.start_link(bad_opts)
+      end
+    end
+
+    test "rejects missing or invalid browser/resolver params without crashing active server" do
+      {bus, server} = start_server()
+      {:ok, keep_id} = Server.browse_services(server, %{type: "_http._tcp"})
+
+      assert {:error, {:invalid_option, {:type, nil}}} = Server.browse_services(server, %{})
+      assert {:error, {:invalid_option, {:name, nil}}} = Server.watch_record(server, %{type: 16})
+      assert {:error, {:invalid_option, {:type, nil}}} = Server.watch_record(server, %{name: "a"})
+      assert {:error, {:invalid_option, {:name, nil}}} = Server.watch_host(server, %{})
+
+      assert {:error, {:invalid_option, {:name, nil}}} =
+               Server.resolve_service_meta(server, %{type: "_http._tcp"})
+
+      assert {:error, {:invalid_option, {:address, nil}}} = Server.resolve_address(server, %{})
+
+      assert {:error, {:invalid_option, {:timeout, -1}}} =
+               Server.register_service(server, @service_spec, timeout: -1)
+
+      # Existing handle and server remain completely healthy
+      assert Process.alive?(server)
+      assert map_size(FakeDBus.active_objects(bus)) == 1
+      assert :ok = Server.cancel(server, keep_id)
+      :ok = Server.stop(server)
+    end
+  end
+
+  describe "resolvers and browsers" do
+    test "resolve_service_meta waits for Found, decodes TXT, and frees resolver" do
+      found_body = [
+        3,
+        0,
+        "Web",
+        "_http._tcp",
+        "local",
+        "web.local",
+        0,
+        "",
+        8080,
+        [~c"version=1", ~c"tls"],
+        4
+      ]
+
+      {bus, server} =
+        start_server(
+          bus_opts: [
+            scripts: %{
+              {:on_start, Messages.service_resolver_interface()} => [
+                {:signals, [{"Found", found_body}]}
+              ]
+            }
+          ]
+        )
+
+      assert {:ok, %{name: "Web", host: "web.local", port: 8080, txt: ["version=1", "tls"]}} =
+               Server.resolve_service_meta(server, %{
+                 name: "Web",
+                 type: "_http._tcp",
+                 domain: "local"
+               })
+
+      refute FakeDBus.state(bus).start_before_match?
+      assert FakeDBus.active_objects(bus) == %{}
+      :ok = Server.stop(server)
+    end
+
+    test "resolve_service_meta frees resolver on Failure and on timeout" do
+      {bus, server} =
+        start_server(
+          bus_opts: [
+            scripts: %{
+              {:on_start, Messages.service_resolver_interface()} => [
+                {:signals, [{"Failure", ["Timeout reached"]}]}
+              ]
+            }
+          ]
+        )
+
+      assert {:error, {:avahi_failure, "Timeout reached"}} =
+               Server.resolve_service_meta(server, %{name: "Gone", type: "_http._tcp"})
+
+      assert FakeDBus.active_objects(bus) == %{}
+
+      # Now test internal timer expiration (no signal sent)
+      assert {:error, :timeout} =
+               Server.resolve_service_meta(server, %{
+                 name: "Silent",
+                 type: "_http._tcp",
+                 timeout: 20
+               })
+
+      assert FakeDBus.active_objects(bus) == %{}
+      :ok = Server.stop(server)
+    end
+
+    test "resolve_address calls Server2.ResolveAddress directly" do
+      {_bus, server} = start_server()
+
+      assert {:ok, %{name: "resolved.local", address: "192.168.1.50"}} =
+               Server.resolve_address(server, %{
+                 interface: Flags.if_unspec(),
+                 protocol: Flags.proto_inet(),
+                 address: "192.168.1.50"
+               })
+
+      :ok = Server.stop(server)
+    end
+
+    test "ignores malformed signals and frees browser on Failure signal" do
+      {bus, server} = start_server()
+      {:ok, id} = Server.browse_domains(server, %{browser_type: Flags.domain_browser_browse()})
+      [path] = Map.keys(FakeDBus.active_objects(bus))
+
+      # Malformed body must not crash server
+      FakeDBus.emit_signal(bus, path, Messages.domain_browser_interface(), "ItemNew", ["bad"])
+
+      # Valid signal still works
+      FakeDBus.emit_signal(
+        bus,
+        path,
+        Messages.domain_browser_interface(),
+        "ItemNew",
+        [0, 0, "local", 4]
+      )
+
+      assert_receive {:avahi_event, ^id, {:item_new, %{domain: "local"}}}
+
+      # Failure frees the browser automatically
+      FakeDBus.emit_signal(
+        bus,
+        path,
+        Messages.domain_browser_interface(),
+        "Failure",
+        ["daemon error"]
+      )
+
+      assert_receive {:avahi_event, ^id, {:error, {:avahi_failure, "daemon error"}}}
+      assert FakeDBus.active_objects(bus) == %{}
+      :ok = Server.stop(server)
+    end
+  end
+
+  describe "disconnect and daemon restart handling" do
+    test "D-Bus disconnect notifies pending waiters, sinks, and clears all handles" do
+      {bus, server} = start_server(sink: self(), bus_opts: [auto_establish?: false])
+      {:ok, _browser_id} = Server.browse_services(server, %{type: "_http._tcp"})
+
+      # Start an async pending registration
+      task = Task.async(fn -> Server.register_service(server, @service_spec) end)
+
+      # Wait until EntryGroup is created on FakeDBus
+      wait_until(fn -> map_size(FakeDBus.active_objects(bus)) == 2 end)
+
+      FakeDBus.disconnect(bus, :socket_closed)
+
+      assert {:error, :disconnected} = Task.await(task)
+      assert_receive {:avahi_disconnected, :socket_closed}
+
+      # Subsequent calls fail cleanly with :disconnected
+      assert {:error, :disconnected} = Server.browse_services(server, %{type: "_http._tcp"})
+      :ok = Server.stop(server)
+    end
+
+    test "NameOwnerChanged for org.freedesktop.Avahi triggers disconnect" do
+      {bus, server} = start_server(sink: self())
+      {:ok, _id} = Server.browse_services(server, %{type: "_http._tcp"})
+
+      FakeDBus.emit_signal(
+        bus,
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "NameOwnerChanged",
+        ["org.freedesktop.Avahi", ":1.10", ":1.11"]
+      )
+
+      assert_receive {:avahi_disconnected, {:avahi_daemon_restarted, ":1.11"}}
+      assert {:error, :disconnected} = Server.browse_services(server, %{type: "_http._tcp"})
+      :ok = Server.stop(server)
+    end
+
+    test "Server2 StateChanged(:failure) frees objects on bus and triggers disconnect" do
+      {bus, server} = start_server(sink: self())
+      {:ok, _id} = Server.browse_services(server, %{type: "_http._tcp"})
+
+      FakeDBus.emit_signal(
+        bus,
+        "/",
+        Messages.server2_interface(),
+        "StateChanged",
+        [Flags.server_failure(), "daemon failure"]
+      )
+
+      assert_receive {:avahi_disconnected, {:avahi_server_failure, "daemon failure"}}
+      assert FakeDBus.active_objects(bus) == %{}
+      trace = FakeDBus.trace(bus)
+      assert Enum.any?(trace, &match?({:call, %{member: "Free"}}, &1))
+      :ok = Server.stop(server)
+    end
+  end
+
+  defp send_state(bus_state, path, eg_state, error) do
+    signal = %{
+      path: path,
+      interface: Messages.entry_group_interface(),
+      member: "StateChanged",
+      body: [eg_state, error]
+    }
+
+    Enum.each(bus_state.matches, fn {ref, %{conn_id: conn_id, owner: owner, rule: rule}} ->
+      if Map.get(rule, :path) == path and
+           Map.get(rule, :interface) == Messages.entry_group_interface() do
+        send(owner, {:fake_dbus_signal, conn_id, ref, signal})
+      end
+    end)
+  end
+
+  defp wait_until(pred, attempts \\ 50)
+  defp wait_until(_pred, 0), do: flunk("condition not met in time")
+
+  defp wait_until(pred, attempts) do
+    if pred.() do
+      :ok
+    else
+      Process.sleep(5)
+      wait_until(pred, attempts - 1)
+    end
+  end
+end

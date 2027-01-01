@@ -2,7 +2,23 @@ defmodule Zeroconf.Avahi do
   @moduledoc """
   Linux Avahi D-Bus backend for `Zeroconf`, communicating with `avahi-daemon`
   over System D-Bus (`org.freedesktop.Avahi.Server2`) via `Rebus`.
+
+  Implements `Zeroconf.Backend` (omitting optional `reconfirm_record/2`, which
+  Avahi does not expose, so `Zeroconf.reconfirm_record/2` returns
+  `{:error, %Zeroconf.Error{reason: :unsupported}}`).
+
+  ## Backend Options (`:backend_opts`)
+
+    * `:dbus` — module implementing `Zeroconf.Avahi.DBus`
+      (default `Zeroconf.Avahi.DBus.Rebus`).
+    * `:dbus_opts` — keyword options forwarded to `dbus.connect/1` (default `[]`).
+    * `:call_timeout` — D-Bus call timeout in milliseconds (default `5_000`).
+    * `:max_retries` — `auto_rename: true` collision retry cap (default `5`).
+    * `:watch_daemon` — watch `Server2.StateChanged` and `NameOwnerChanged` for
+      `org.freedesktop.Avahi` (default `true`).
   """
+
+  @behaviour Zeroconf.Backend
 
   use Zeroconf.Avahi.Boundary,
     top_level?: true,
@@ -14,4 +30,629 @@ defmodule Zeroconf.Avahi do
       Zeroconf.Avahi.DBus.Rebus
     ],
     exports: :all
+
+  alias Zeroconf.Avahi.Codec.Flags
+  alias Zeroconf.Avahi.DBus.Rebus, as: RebusTransport
+  alias Zeroconf.Avahi.Server
+  alias Zeroconf.Codec.Txt
+  alias Zeroconf.{Error, Instance, Record, Service}
+
+  @default_call_timeout 5_000
+  @default_max_retries 5
+  @call_timeout_grace 1_000
+
+  @type handle_kind ::
+          :service
+          | :alias
+          | :record
+          | :service_browser
+          | :service_type_browser
+          | :domain_browser
+          | :record_browser
+          | :host_name_resolver
+
+  @type state :: %__MODULE__{
+          server: pid(),
+          call_timeout: timeout(),
+          active_handles: %{optional(Server.handle_id()) => handle_kind()}
+        }
+
+  defstruct [
+    :server,
+    call_timeout: @default_call_timeout,
+    active_handles: %{}
+  ]
+
+  # ---------------------------------------------------------------------------
+  # Zeroconf.Backend callbacks
+  # ---------------------------------------------------------------------------
+
+  @impl Zeroconf.Backend
+  def init(opts) do
+    case parse_init_opts(opts) do
+      {:ok, server_opts, call_timeout} ->
+        case Server.start_link(server_opts) do
+          {:ok, pid} ->
+            {:ok, %__MODULE__{server: pid, call_timeout: call_timeout, active_handles: %{}}}
+
+          {:error, reason} ->
+            {:error, to_error(reason)}
+        end
+
+      {:error, %Error{} = err} ->
+        {:error, err}
+    end
+  end
+
+  defp parse_init_opts(opts) do
+    with :ok <- validate_keyword_list(opts, :opts),
+         dbus = Keyword.get(opts, :dbus, RebusTransport),
+         dbus_opts = Keyword.get(opts, :dbus_opts, []),
+         call_timeout = Keyword.get(opts, :call_timeout, @default_call_timeout),
+         max_retries = Keyword.get(opts, :max_retries, @default_max_retries),
+         watch_daemon = Keyword.get(opts, :watch_daemon, true),
+         :ok <- validate_dbus_module(dbus),
+         :ok <- validate_keyword_list(dbus_opts, :dbus_opts),
+         :ok <- validate_timeout(call_timeout, :call_timeout),
+         :ok <- validate_non_neg_integer(max_retries, :max_retries),
+         :ok <- validate_boolean(watch_daemon, :watch_daemon) do
+      server_opts = [
+        dbus: dbus,
+        dbus_opts: dbus_opts,
+        sink: self(),
+        call_timeout: call_timeout,
+        max_retries: max_retries,
+        watch_daemon: watch_daemon
+      ]
+
+      {:ok, server_opts, call_timeout}
+    end
+  end
+
+  @impl Zeroconf.Backend
+  def register_service(opts, %__MODULE__{} = state) do
+    domain = Keyword.get(opts, :domain, "local")
+    host = Keyword.get(opts, :host, nil)
+    if_idx = Keyword.get(opts, :interface_index, 0)
+    auto_rename = Keyword.get(opts, :auto_rename, false)
+
+    spec = %{
+      interface: Flags.interface_from_index(if_idx),
+      protocol: Flags.proto_unspec(),
+      flags: Flags.service_publish_flags(),
+      name: Keyword.fetch!(opts, :name),
+      type: Keyword.fetch!(opts, :type),
+      domain: domain || "",
+      host: host || "",
+      port: Keyword.fetch!(opts, :port),
+      txt: Keyword.get(opts, :txt, []),
+      subtypes: Keyword.get(opts, :subtypes, [])
+    }
+
+    reg_opts = [auto_rename: auto_rename, timeout: state.call_timeout]
+    gen_timeout = call_timeout_with_grace(state.call_timeout)
+
+    case safe_call(fn -> Server.register_service(state.server, spec, reg_opts, gen_timeout) end) do
+      {:ok, handle_id, {:service, est}} ->
+        service = %Service{
+          name: est.name,
+          type: est.type,
+          domain: normalize_domain(est.domain, domain),
+          subtypes: est.subtypes,
+          host: empty_to_nil(est.host),
+          port: est.port,
+          txt: est.txt,
+          interface_index: Flags.index_from_interface(est.interface)
+        }
+
+        {:ok, handle_id, service, put_handle(state, handle_id, :service)}
+
+      {:error, :collision} ->
+        {:error, :collision, state}
+
+      {:error, reason} ->
+        {:error, to_error(reason), state}
+    end
+  end
+
+  @impl Zeroconf.Backend
+  def update_service_txt(handle_id, txt, %__MODULE__{} = state) do
+    gen_timeout = call_timeout_with_grace(state.call_timeout)
+
+    case safe_call(fn -> Server.update_service_txt(state.server, handle_id, txt, gen_timeout) end) do
+      :ok -> {:ok, state}
+      {:error, reason} -> {:error, to_error(reason), state}
+    end
+  end
+
+  @impl Zeroconf.Backend
+  def register_alias(hostname, ip, opts, %__MODULE__{} = state) do
+    if_idx = Keyword.get(opts, :interface_index, 0)
+
+    spec = %{
+      interface: Flags.interface_from_index(if_idx),
+      protocol: Flags.proto_unspec(),
+      flags: Flags.alias_publish_flags(),
+      name: hostname,
+      address: format_ip(ip)
+    }
+
+    reg_opts = [timeout: state.call_timeout]
+    gen_timeout = call_timeout_with_grace(state.call_timeout)
+
+    case safe_call(fn -> Server.register_alias(state.server, spec, reg_opts, gen_timeout) end) do
+      {:ok, handle_id, {:alias, _est}} ->
+        {:ok, handle_id, put_handle(state, handle_id, :alias)}
+
+      {:error, :collision} ->
+        {:error, :collision, state}
+
+      {:error, reason} ->
+        {:error, to_error(reason), state}
+    end
+  end
+
+  @impl Zeroconf.Backend
+  def register_record(%Record{} = record, opts, %__MODULE__{} = state) do
+    shared = Keyword.get(opts, :shared, false)
+
+    with :ok <- validate_avahi_ttl(record.ttl),
+         {:ok, rr_class} <- Flags.encode_rr_class(record.class),
+         {:ok, rr_type} <- Flags.encode_rr_type(record.type) do
+      spec = %{
+        interface: Flags.interface_from_index(record.interface_index),
+        protocol: Flags.proto_unspec(),
+        flags: Flags.record_publish_flags(shared: shared),
+        name: record.name,
+        class: rr_class,
+        type: rr_type,
+        ttl: record.ttl,
+        rdata: record.rdata
+      }
+
+      do_register_record(state, spec)
+    else
+      {:error, reason} ->
+        {:error, to_error(reason), state}
+    end
+  end
+
+  defp do_register_record(state, spec) do
+    reg_opts = [timeout: state.call_timeout]
+    gen_timeout = call_timeout_with_grace(state.call_timeout)
+
+    case safe_call(fn -> Server.register_record(state.server, spec, reg_opts, gen_timeout) end) do
+      {:ok, handle_id, {:record, _est}} ->
+        {:ok, handle_id, put_handle(state, handle_id, :record)}
+
+      {:error, :collision} ->
+        {:error, :collision, state}
+
+      {:error, reason} ->
+        {:error, to_error(reason), state}
+    end
+  end
+
+  @impl Zeroconf.Backend
+  def update_record(handle_id, rdata, opts, %__MODULE__{} = state) do
+    ttl = Keyword.get(opts, :ttl, Flags.default_ttl_host_name())
+
+    case validate_avahi_ttl(ttl) do
+      :ok ->
+        do_update_record(state, handle_id, rdata, ttl)
+
+      {:error, reason} ->
+        {:error, to_error(reason), state}
+    end
+  end
+
+  defp do_update_record(state, handle_id, rdata, ttl) do
+    gen_timeout = call_timeout_with_grace(state.call_timeout)
+
+    case safe_call(fn ->
+           Server.update_record(state.server, handle_id, rdata, ttl, gen_timeout)
+         end) do
+      :ok -> {:ok, state}
+      {:error, reason} -> {:error, to_error(reason), state}
+    end
+  end
+
+  @impl Zeroconf.Backend
+  def browse_services(type, opts, %__MODULE__{} = state) do
+    params = %{
+      interface: Flags.interface_from_index(Keyword.get(opts, :interface_index, 0)),
+      protocol: Flags.proto_unspec(),
+      type: type,
+      domain: Keyword.get(opts, :domain, ""),
+      flags: 0
+    }
+
+    start_watcher(state, :service_browser, fn timeout ->
+      Server.browse_services(state.server, params, timeout)
+    end)
+  end
+
+  @impl Zeroconf.Backend
+  def browse_service_types(opts, %__MODULE__{} = state) do
+    params = %{
+      interface: Flags.interface_from_index(Keyword.get(opts, :interface_index, 0)),
+      protocol: Flags.proto_unspec(),
+      domain: Keyword.get(opts, :domain, ""),
+      flags: 0
+    }
+
+    start_watcher(state, :service_type_browser, fn timeout ->
+      Server.browse_service_types(state.server, params, timeout)
+    end)
+  end
+
+  @impl Zeroconf.Backend
+  def browse_domains(opts, %__MODULE__{} = state) do
+    btype = Flags.encode_domain_browser_type(Keyword.get(opts, :type, :browse))
+
+    params = %{
+      interface: Flags.interface_from_index(Keyword.get(opts, :interface_index, 0)),
+      protocol: Flags.proto_unspec(),
+      domain: "",
+      browser_type: btype,
+      flags: 0
+    }
+
+    start_watcher(state, :domain_browser, fn timeout ->
+      Server.browse_domains(state.server, params, timeout)
+    end)
+  end
+
+  @impl Zeroconf.Backend
+  def watch_record(name, rr_type, opts, %__MODULE__{} = state) do
+    with {:ok, rr_class} <- Flags.encode_rr_class(Keyword.get(opts, :class, :in)),
+         {:ok, encoded_type} <- Flags.encode_rr_type(rr_type) do
+      params = %{
+        interface: Flags.interface_from_index(Keyword.get(opts, :interface_index, 0)),
+        protocol: Flags.proto_unspec(),
+        name: name,
+        class: rr_class,
+        type: encoded_type,
+        flags: 0
+      }
+
+      start_watcher(state, :record_browser, fn timeout ->
+        Server.watch_record(state.server, params, timeout)
+      end)
+    else
+      {:error, reason} ->
+        {:error, to_error(reason), state}
+    end
+  end
+
+  @impl Zeroconf.Backend
+  def watch_host(hostname, opts, %__MODULE__{} = state) do
+    family = Keyword.get(opts, :family, :any)
+
+    params = %{
+      interface: Flags.interface_from_index(Keyword.get(opts, :interface_index, 0)),
+      protocol: Flags.proto_unspec(),
+      name: hostname,
+      aprotocol: Flags.proto_from_family(family),
+      flags: 0
+    }
+
+    start_watcher(state, :host_name_resolver, fn timeout ->
+      Server.watch_host(state.server, params, timeout)
+    end)
+  end
+
+  @impl Zeroconf.Backend
+  def resolve_service_meta(%Instance{} = instance, opts, %__MODULE__{} = state) do
+    timeout = Keyword.get(opts, :timeout, state.call_timeout)
+    family = Keyword.get(opts, :family, :any)
+
+    params = %{
+      interface: Flags.interface_from_index(instance.interface_index),
+      protocol: Flags.proto_unspec(),
+      name: instance.name,
+      type: instance.type,
+      domain: instance.domain || "",
+      aprotocol: Flags.proto_from_family(family),
+      flags: Flags.lookup_flags(no_address: true),
+      timeout: timeout
+    }
+
+    gen_timeout = call_timeout_with_grace(timeout)
+
+    case safe_call(fn -> Server.resolve_service_meta(state.server, params, gen_timeout) end) do
+      {:ok, found} ->
+        case Txt.decode_entries(found.txt) do
+          {:ok, txt} ->
+            service = %Service{
+              name: found.name,
+              type: found.type,
+              domain: found.domain,
+              host: empty_to_nil(found.host),
+              port: found.port,
+              txt: txt,
+              interface_index: Flags.index_from_interface(found.interface)
+            }
+
+            {:ok, service, state}
+
+          {:error, %Error{} = err} ->
+            {:error, err, state}
+        end
+
+      {:error, reason} ->
+        {:error, to_error(reason), state}
+    end
+  end
+
+  @impl Zeroconf.Backend
+  def resolve_address(ip, opts, %__MODULE__{} = state) do
+    timeout = Keyword.get(opts, :timeout, state.call_timeout)
+    if_idx = Keyword.get(opts, :interface_index, 0)
+
+    params = %{
+      interface: Flags.interface_from_index(if_idx),
+      protocol: Flags.proto_unspec(),
+      address: format_ip(ip),
+      flags: 0,
+      timeout: timeout
+    }
+
+    gen_timeout = call_timeout_with_grace(timeout)
+
+    case safe_call(fn -> Server.resolve_address(state.server, params, gen_timeout) end) do
+      {:ok, %{name: hostname}} -> {:ok, hostname, state}
+      {:error, reason} -> {:error, to_error(reason), state}
+    end
+  end
+
+  @impl Zeroconf.Backend
+  def cancel(handle_id, %__MODULE__{} = state) do
+    gen_timeout = call_timeout_with_grace(state.call_timeout)
+    _ = safe_call(fn -> Server.cancel(state.server, handle_id, gen_timeout) end)
+    {:ok, delete_handle(state, handle_id)}
+  end
+
+  @impl Zeroconf.Backend
+  def handle_info({:avahi_disconnected, reason}, %__MODULE__{} = state) do
+    events = disconnect_events(state.active_handles, reason)
+    {:stop, {:disconnected, reason}, events, %{state | active_handles: %{}}}
+  end
+
+  def handle_info({:EXIT, server_pid, reason}, %__MODULE__{server: server_pid} = state) do
+    events = disconnect_events(state.active_handles, reason)
+    {:stop, {:disconnected, reason}, events, %{state | active_handles: %{}}}
+  end
+
+  def handle_info({:avahi_event, handle_id, raw_event}, %__MODULE__{} = state) do
+    case Map.fetch(state.active_handles, handle_id) do
+      {:ok, kind} ->
+        translate_handle_event(state, handle_id, kind, raw_event)
+
+      :error ->
+        {:ok, [], state}
+    end
+  end
+
+  def handle_info(_msg, %__MODULE__{} = state) do
+    {:ok, [], state}
+  end
+
+  @impl Zeroconf.Backend
+  def terminate(_reason, %__MODULE__{server: server}) when is_pid(server) do
+    Server.stop(server)
+  catch
+    :exit, _reason -> :ok
+  end
+
+  def terminate(_reason, _state), do: :ok
+
+  # ---------------------------------------------------------------------------
+  # Event translation
+  # ---------------------------------------------------------------------------
+
+  defp translate_handle_event(state, handle_id, _kind, {:error, reason}) do
+    err = to_error(reason)
+    {:ok, [{:event, handle_id, {:error, err}}], delete_handle(state, handle_id)}
+  end
+
+  defp translate_handle_event(state, handle_id, :service_browser, {:item_new, item}) do
+    instance = %Instance{
+      name: item.name,
+      type: item.type,
+      domain: item.domain,
+      interface_index: Flags.index_from_interface(item.interface)
+    }
+
+    {:ok, [{:event, handle_id, {:service_added, instance}}], state}
+  end
+
+  defp translate_handle_event(state, handle_id, :service_browser, {:item_remove, item}) do
+    instance = %Instance{
+      name: item.name,
+      type: item.type,
+      domain: item.domain,
+      interface_index: Flags.index_from_interface(item.interface)
+    }
+
+    {:ok, [{:event, handle_id, {:service_removed, instance}}], state}
+  end
+
+  defp translate_handle_event(state, handle_id, :service_type_browser, {:item_new, item}) do
+    event =
+      {:service_type_added, item.type, item.domain, Flags.index_from_interface(item.interface)}
+
+    {:ok, [{:event, handle_id, event}], state}
+  end
+
+  defp translate_handle_event(state, handle_id, :service_type_browser, {:item_remove, item}) do
+    event =
+      {:service_type_removed, item.type, item.domain, Flags.index_from_interface(item.interface)}
+
+    {:ok, [{:event, handle_id, event}], state}
+  end
+
+  defp translate_handle_event(state, handle_id, :domain_browser, {:item_new, item}) do
+    event = {:domain_added, item.domain, Flags.index_from_interface(item.interface)}
+    {:ok, [{:event, handle_id, event}], state}
+  end
+
+  defp translate_handle_event(state, handle_id, :domain_browser, {:item_remove, item}) do
+    event = {:domain_removed, item.domain, Flags.index_from_interface(item.interface)}
+    {:ok, [{:event, handle_id, event}], state}
+  end
+
+  defp translate_handle_event(state, handle_id, :record_browser, {:item_new, item}) do
+    record = build_record(item)
+    {:ok, [{:event, handle_id, {:record_added, record}}], state}
+  end
+
+  defp translate_handle_event(state, handle_id, :record_browser, {:item_remove, item}) do
+    record = build_record(item)
+    {:ok, [{:event, handle_id, {:record_removed, record}}], state}
+  end
+
+  defp translate_handle_event(state, handle_id, :host_name_resolver, {:found, found}) do
+    case parse_ip(found.address) do
+      {:ok, ip} ->
+        event = {:address_added, ip, Flags.index_from_interface(found.interface)}
+        {:ok, [{:event, handle_id, event}], state}
+
+      :error ->
+        {:ok, [], state}
+    end
+  end
+
+  defp translate_handle_event(state, handle_id, _kind, :all_for_now) do
+    {:ok, [{:event, handle_id, :all_for_now}], state}
+  end
+
+  defp translate_handle_event(state, _handle_id, _kind, _ignored) do
+    {:ok, [], state}
+  end
+
+  # ---------------------------------------------------------------------------
+  # Helpers
+  # ---------------------------------------------------------------------------
+
+  defp start_watcher(state, kind, start_fun) do
+    gen_timeout = call_timeout_with_grace(state.call_timeout)
+
+    case safe_call(fn -> start_fun.(gen_timeout) end) do
+      {:ok, handle_id} ->
+        {:ok, handle_id, put_handle(state, handle_id, kind)}
+
+      {:error, reason} ->
+        {:error, to_error(reason), state}
+    end
+  end
+
+  defp put_handle(state, handle_id, kind) do
+    %{state | active_handles: Map.put(state.active_handles, handle_id, kind)}
+  end
+
+  defp delete_handle(state, handle_id) do
+    %{state | active_handles: Map.delete(state.active_handles, handle_id)}
+  end
+
+  defp disconnect_events(active_handles, reason) do
+    err = Error.new(:disconnected, reason)
+
+    active_handles
+    |> Map.keys()
+    |> Enum.sort()
+    |> Enum.map(&{:event, &1, {:error, err}})
+  end
+
+  defp build_record(item) do
+    %Record{
+      name: item.name,
+      type: decode_zeroconf_rr_type(item.type),
+      class: Flags.decode_rr_class(item.class),
+      rdata: item.rdata,
+      ttl: 0,
+      interface_index: Flags.index_from_interface(item.interface)
+    }
+  end
+
+  defp decode_zeroconf_rr_type(1), do: :a
+  defp decode_zeroconf_rr_type(5), do: :cname
+  defp decode_zeroconf_rr_type(12), do: :ptr
+  defp decode_zeroconf_rr_type(16), do: :txt
+  defp decode_zeroconf_rr_type(28), do: :aaaa
+  defp decode_zeroconf_rr_type(33), do: :srv
+  defp decode_zeroconf_rr_type(n) when is_integer(n) and n >= 0 and n <= 65_535, do: n
+
+  defp safe_call(fun) do
+    fun.()
+  catch
+    :exit, {:timeout, _} -> {:error, :timeout}
+    :exit, _reason -> {:error, :disconnected}
+  end
+
+  defp call_timeout_with_grace(:infinity), do: :infinity
+  defp call_timeout_with_grace(ms) when is_integer(ms) and ms >= 0, do: ms + @call_timeout_grace
+
+  defp validate_avahi_ttl(ttl) when is_integer(ttl) and ttl >= 1, do: :ok
+  defp validate_avahi_ttl(ttl), do: {:error, {:invalid_option, {:ttl, ttl}}}
+
+  defp format_ip(ip), do: ip |> :inet.ntoa() |> List.to_string()
+
+  defp parse_ip(addr) when is_binary(addr) do
+    case :inet.parse_strict_address(String.to_charlist(addr)) do
+      {:ok, ip} -> {:ok, ip}
+      {:error, _} -> :error
+    end
+  end
+
+  defp parse_ip(_other), do: :error
+
+  defp validate_keyword_list(opts, key) do
+    if Keyword.keyword?(opts),
+      do: :ok,
+      else: {:error, Error.new(:invalid_option, {key, opts})}
+  end
+
+  defp validate_dbus_module(mod) when is_atom(mod) and mod != nil, do: :ok
+  defp validate_dbus_module(other), do: {:error, Error.new(:invalid_option, {:dbus, other})}
+
+  defp validate_timeout(:infinity, _key), do: :ok
+  defp validate_timeout(ms, _key) when is_integer(ms) and ms >= 0, do: :ok
+  defp validate_timeout(other, key), do: {:error, Error.new(:invalid_option, {key, other})}
+
+  defp validate_non_neg_integer(n, _key) when is_integer(n) and n >= 0, do: :ok
+
+  defp validate_non_neg_integer(other, key),
+    do: {:error, Error.new(:invalid_option, {key, other})}
+
+  defp validate_boolean(b, _key) when is_boolean(b), do: :ok
+  defp validate_boolean(other, key), do: {:error, Error.new(:invalid_option, {key, other})}
+
+  defp normalize_domain("", default) when is_binary(default) and byte_size(default) > 0,
+    do: default
+
+  defp normalize_domain("", _default), do: "local"
+  defp normalize_domain(domain, _default), do: domain
+
+  defp empty_to_nil(""), do: nil
+  defp empty_to_nil(value), do: value
+
+  defp to_error(%Error{} = err), do: err
+  defp to_error(:collision), do: Error.new(:collision)
+  defp to_error(:timeout), do: Error.new(:timeout)
+  defp to_error(:disconnected), do: Error.new(:disconnected)
+  defp to_error(:not_found), do: Error.new(:not_found)
+  defp to_error({:invalid_option, detail}), do: Error.new(:invalid_option, detail)
+  defp to_error(:invalid_rr_class), do: Error.new(:invalid_option, :class)
+  defp to_error(:invalid_rr_type), do: Error.new(:invalid_option, :type)
+  defp to_error(:invalid_registration), do: Error.new(:invalid_option, :registration)
+  defp to_error(:invalid_update), do: Error.new(:invalid_option, :update)
+  defp to_error(:not_established), do: Error.new(:invalid_state, :not_established)
+  defp to_error(:not_a_service), do: Error.new(:invalid_state, :not_a_service)
+  defp to_error(:not_a_record), do: Error.new(:invalid_state, :not_a_record)
+  defp to_error(:not_an_entry_group), do: Error.new(:invalid_state, :not_an_entry_group)
+  defp to_error(:freed), do: Error.new(:invalid_state, :freed)
+  defp to_error({:avahi_failure, detail}), do: Error.new(:daemon_error, detail)
+  defp to_error({:dbus_error, detail}), do: Error.new(:daemon_error, detail)
+  defp to_error(other), do: Error.new(:daemon_error, other)
 end

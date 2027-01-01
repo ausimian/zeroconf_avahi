@@ -1,0 +1,22 @@
+name = "ZeroconfAvahiServer"
+defaultTargets = ["ServerProofs"]
+
+[[require]]
+name = "Lynx"
+path = "../../../deps/lynx/Lean"
+
+[[lean_lib]]
+name = "Erlang"
+srcDir = "../../../tmp/Zeroconf.Avahi.ServerLawsTest/laws-Server"
+leanOptions = { linter.unusedVariables = false }
+globs = ["Erlang.+"]
+
+[[lean_lib]]
+name = "Elixir"
+srcDir = "../../../tmp/Zeroconf.Avahi.ServerLawsTest/laws-Server"
+leanOptions = { linter.unusedVariables = false }
+globs = ["Elixir.+"]
+
+[[lean_lib]]
+name = "ServerProofs"
+roots = ["ServerProofs"]

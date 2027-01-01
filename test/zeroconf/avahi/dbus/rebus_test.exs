@@ -1,0 +1,172 @@
+defmodule Zeroconf.Avahi.DBus.RebusTest do
+  use ExUnit.Case, async: true
+
+  alias Zeroconf.Avahi.Codec.Messages
+  alias Zeroconf.Avahi.DBus.Rebus, as: RebusAdapter
+
+  describe "handle_msg/2" do
+    test "decodes inbound Rebus signal messages" do
+      conn = %{pid: self(), mon_ref: make_ref(), match_timeout: 5_000}
+      sub_ref = make_ref()
+
+      msg =
+        Rebus.Message.new!(:signal,
+          path: "/Client0/ServiceBrowser1",
+          interface: "org.freedesktop.Avahi.ServiceBrowser",
+          member: "AllForNow"
+        )
+
+      assert {:signal, ^sub_ref,
+              %{
+                path: "/Client0/ServiceBrowser1",
+                interface: "org.freedesktop.Avahi.ServiceBrowser",
+                member: "AllForNow",
+                body: []
+              }} = RebusAdapter.handle_msg(conn, {sub_ref, msg})
+    end
+
+    test "classifies connection :DOWN as {:disconnected, reason}" do
+      pid = spawn(fn -> :ok end)
+      mon_ref = make_ref()
+      conn = %{pid: pid, mon_ref: mon_ref, match_timeout: 5_000}
+
+      assert {:disconnected, :closed} =
+               RebusAdapter.handle_msg(conn, {:DOWN, mon_ref, :process, pid, :closed})
+    end
+
+    test "classifies :rebus_match_uncertain as {:disconnected, :match_rule_uncertain}" do
+      pid = self()
+      conn = %{pid: pid, mon_ref: make_ref(), match_timeout: 5_000}
+      rule = Rebus.MatchRule.new!(interface: "org.freedesktop.Avahi.EntryGroup")
+
+      assert {:disconnected, :match_rule_uncertain} =
+               RebusAdapter.handle_msg(conn, {:rebus_match_uncertain, pid, nil, rule})
+    end
+
+    test "ignores unrelated messages and non-signal Rebus messages" do
+      conn = %{pid: self(), mon_ref: make_ref(), match_timeout: 5_000}
+      other_mon = make_ref()
+
+      assert :ignore ==
+               RebusAdapter.handle_msg(conn, {:DOWN, other_mon, :process, self(), :normal})
+
+      assert :ignore == RebusAdapter.handle_msg(conn, :unrelated)
+    end
+  end
+
+  describe "build_method_call/1" do
+    test "omits SIGNATURE header field on empty-body calls" do
+      {:ok, msg} = RebusAdapter.build_method_call(Messages.entry_group_new())
+      refute Map.has_key?(msg.header_fields, :signature)
+      assert msg.body == []
+    end
+
+    test "includes SIGNATURE header field on non-empty calls" do
+      {:ok, msg} =
+        RebusAdapter.build_method_call(Messages.get_alternative_service_name("My App"))
+
+      assert msg.header_fields.signature == "s"
+      assert msg.body == ["My App"]
+    end
+  end
+
+  describe "resolve_rule_sender/4" do
+    test "synchronously resolves well-known Avahi sender to its unique bus name" do
+      rule = %{
+        sender: "org.freedesktop.Avahi",
+        path: "/Client0/ServiceBrowser1",
+        interface: "org.freedesktop.Avahi.ServiceBrowser"
+      }
+
+      caller = fn %Rebus.Message{header_fields: headers, body: body}, _timeout ->
+        assert headers.destination == "org.freedesktop.DBus"
+        assert headers.member == "GetNameOwner"
+        assert body == ["org.freedesktop.Avahi"]
+
+        reply =
+          Rebus.Message.new!(:method_return,
+            reply_serial: 1,
+            signature: "s",
+            body: [":1.42"]
+          )
+
+        {:ok, reply}
+      end
+
+      assert {:ok, %{sender: ":1.42", path: "/Client0/ServiceBrowser1"}} =
+               RebusAdapter.resolve_rule_sender(self(), rule, 5_000, caller)
+    end
+
+    test "keeps well-known sender on NameHasNoOwner (pre-activation broadcast watch)" do
+      rule = %{
+        sender: "org.freedesktop.Avahi",
+        path: "/",
+        interface: "org.freedesktop.Avahi.Server2",
+        member: "StateChanged"
+      }
+
+      caller = fn _msg, _timeout ->
+        err =
+          Rebus.Message.new!(:error,
+            error_name: "org.freedesktop.DBus.Error.NameHasNoOwner",
+            reply_serial: 1,
+            signature: "s",
+            body: ["Could not get owner of name 'org.freedesktop.Avahi'"]
+          )
+
+        {:error, {:dbus_error, err}}
+      end
+
+      assert {:ok, ^rule} = RebusAdapter.resolve_rule_sender(self(), rule, 5_000, caller)
+    end
+
+    test "propagates other D-Bus and transport errors cleanly" do
+      rule = %{sender: "org.freedesktop.Avahi", path: "/Client0/Obj1"}
+
+      err_caller = fn _msg, _timeout ->
+        err =
+          Rebus.Message.new!(:error,
+            error_name: "org.freedesktop.DBus.Error.AccessDenied",
+            reply_serial: 1,
+            signature: "s",
+            body: ["denied"]
+          )
+
+        {:error, {:dbus_error, err}}
+      end
+
+      assert {:error, {:dbus_error, {"org.freedesktop.DBus.Error.AccessDenied", "denied"}}} =
+               RebusAdapter.resolve_rule_sender(self(), rule, 5_000, err_caller)
+
+      assert {:error, :timeout} =
+               RebusAdapter.resolve_rule_sender(self(), rule, 5_000, fn _, _ ->
+                 {:error, :timeout}
+               end)
+    end
+
+    test "skips GetNameOwner for org.freedesktop.DBus and unique bus names" do
+      fail_caller = fn _msg, _timeout -> flunk("GetNameOwner should not be called") end
+
+      dbus_rule = %{sender: "org.freedesktop.DBus", member: "NameOwnerChanged"}
+      unique_rule = %{sender: ":1.99", path: "/Client0/Obj1"}
+
+      assert {:ok, ^dbus_rule} =
+               RebusAdapter.resolve_rule_sender(self(), dbus_rule, 5_000, fail_caller)
+
+      assert {:ok, ^unique_rule} =
+               RebusAdapter.resolve_rule_sender(self(), unique_rule, 5_000, fail_caller)
+    end
+  end
+
+  describe "connect/1" do
+    test "returns an error cleanly when target Unix socket does not exist and normalizes :infinity match_timeout" do
+      missing = %{
+        family: :local,
+        path: "/tmp/zeroconf_avahi_missing_#{System.unique_integer()}.sock"
+      }
+
+      assert {:error, _reason} =
+               RebusAdapter.connect(address: missing, timeout: 100, match_timeout: :infinity)
+    end
+  end
+end

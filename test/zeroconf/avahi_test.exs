@@ -1,14 +1,473 @@
 defmodule Zeroconf.AvahiTest do
   use ExUnit.Case, async: true
 
-  alias Zeroconf.Avahi.Test.LayerDependencies
+  import Bitwise, only: [band: 2]
+
+  alias Zeroconf.Avahi.Codec.{Flags, Messages}
+  alias Zeroconf.Avahi.Test.{FakeDBus, LayerDependencies}
+  alias Zeroconf.{Error, Instance, Record, Service}
 
   @external_resource Boundary.Mix.manifest_path("boundary_references")
   @external_resource Boundary.Mix.manifest_path("boundary_modules")
   @external_resource Path.join(Mix.Project.manifest_path(), "compile.elixir")
 
-  test "loads root module and satisfies layer boundaries" do
+  defp start_zeroconf(opts \\ []) do
+    bus_opts = Keyword.get(opts, :bus_opts, [])
+    {:ok, bus} = FakeDBus.start_link(bus_opts)
+
+    backend_opts =
+      opts
+      |> Keyword.get(:backend_opts, [])
+      |> Keyword.put(:dbus, FakeDBus)
+      |> Keyword.put(:dbus_opts, bus: bus)
+
+    {:ok, zc} = Zeroconf.start_link(backend: Zeroconf.Avahi, backend_opts: backend_opts)
+    {bus, zc}
+  end
+
+  test "loads root module, omits optional reconfirm_record/2, and satisfies layer boundaries" do
     assert Code.ensure_loaded?(Zeroconf.Avahi)
+    refute function_exported?(Zeroconf.Avahi, :reconfirm_record, 2)
     assert :ok == LayerDependencies.check_architecture()
+  end
+
+  describe "end-to-end Zeroconf API with Zeroconf.Avahi backend" do
+    test "register_service, update_service_txt, auto_rename, collision, and cancel" do
+      {bus, zc} = start_zeroconf()
+
+      assert {:ok, ref, %Service{name: "Web", type: "_http._tcp", port: 4000, txt: [{"v", "1"}]}} =
+               Zeroconf.register_service(zc,
+                 name: "Web",
+                 type: "_http._tcp",
+                 port: 4000,
+                 txt: [{"v", "1"}],
+                 subtypes: ["_admin"]
+               )
+
+      assert :ok = Zeroconf.update_service_txt(zc, ref, [{"v", "2"}, "tls"])
+
+      # Synchronous collision with auto_rename: false returns {:error, :collision}
+      FakeDBus.set_script(bus, "AddService", [
+        {:reply, {:error, {:dbus_error, {Messages.collision_error(), "collision"}}}}
+      ])
+
+      assert {:error, :collision} =
+               Zeroconf.register_service(zc,
+                 name: "Web",
+                 type: "_http._tcp",
+                 port: 4000,
+                 auto_rename: false
+               )
+
+      # Synchronous collision with auto_rename: true returns renamed service
+      FakeDBus.set_script(bus, "AddService", [
+        {:reply, {:error, {:dbus_error, {Messages.collision_error(), "collision"}}}}
+      ])
+
+      assert {:ok, ref2, %Service{name: "Web #2"}} =
+               Zeroconf.register_service(zc,
+                 name: "Web",
+                 type: "_http._tcp",
+                 port: 4000,
+                 auto_rename: true
+               )
+
+      assert :ok = Zeroconf.cancel(zc, ref)
+      assert :ok = Zeroconf.cancel(zc, ref2)
+      assert {:error, :not_found} = Zeroconf.cancel(zc, ref)
+      assert FakeDBus.active_objects(bus) == %{}
+    end
+
+    test "register_alias sets AVAHI_PUBLISH_NO_REVERSE and supports IPv4 and IPv6" do
+      {bus, zc} = start_zeroconf()
+
+      assert {:ok, r4} =
+               Zeroconf.register_alias(zc, "alias4.local", {192, 168, 1, 50}, interface_index: 4)
+
+      assert {:ok, r6} =
+               Zeroconf.register_alias(zc, "alias6.local", {0xFE80, 0, 0, 0, 0, 0, 0, 1},
+                 interface_index: 4
+               )
+
+      trace = FakeDBus.trace(bus)
+
+      assert Enum.any?(trace, fn
+               {:call,
+                %{member: "AddAddress", args: [4, -1, flags, "alias4.local", "192.168.1.50"]}} ->
+                 band(flags, Flags.publish_no_reverse()) == Flags.publish_no_reverse()
+
+               _ ->
+                 false
+             end)
+
+      assert Enum.any?(trace, fn
+               {:call, %{member: "AddAddress", args: [4, -1, flags, "alias6.local", "fe80::1"]}} ->
+                 band(flags, Flags.publish_no_reverse()) == Flags.publish_no_reverse()
+
+               _ ->
+                 false
+             end)
+
+      assert :ok = Zeroconf.cancel(zc, r4)
+      assert :ok = Zeroconf.cancel(zc, r6)
+      assert FakeDBus.active_objects(bus) == %{}
+    end
+
+    test "register_record and update_record encode shared/unique flags and reject ttl == 0" do
+      {bus, zc} = start_zeroconf()
+
+      rec = %Record{name: "host.local", type: :txt, rdata: <<3, "k=1">>, ttl: 120}
+      assert {:ok, ref} = Zeroconf.register_record(zc, rec, shared: true)
+      assert :ok = Zeroconf.update_record(zc, ref, <<3, "k=2">>, ttl: 60)
+
+      bad_rec = %Record{name: "host.local", type: :txt, rdata: <<3, "k=1">>, ttl: 0}
+      assert {:error, %Error{reason: :invalid_option}} = Zeroconf.register_record(zc, bad_rec)
+
+      assert {:error, %Error{reason: :invalid_option}} =
+               Zeroconf.update_record(zc, ref, <<3, "k=3">>, ttl: 0)
+
+      trace = FakeDBus.trace(bus)
+
+      assert Enum.any?(trace, fn
+               {:call, %{member: "AddRecord", args: [-1, -1, flags, "host.local", 1, 16, 120, _]}} ->
+                 band(flags, Flags.publish_allow_multiple()) == Flags.publish_allow_multiple()
+
+               _ ->
+                 false
+             end)
+
+      assert :ok = Zeroconf.cancel(zc, ref)
+    end
+
+    test "browse_services, browse_service_types, browse_domains, and watch_record deliver typed events" do
+      {bus, zc} = start_zeroconf()
+
+      assert {:ok, s_ref} = Zeroconf.browse_services(zc, "_http._tcp")
+      assert {:ok, t_ref} = Zeroconf.browse_service_types(zc)
+      assert {:ok, d_ref} = Zeroconf.browse_domains(zc, type: :browse)
+      assert {:ok, r_ref} = Zeroconf.watch_record(zc, "host.local", :txt)
+
+      objs = FakeDBus.active_objects(bus)
+      s_path = path_for(objs, Messages.service_browser_interface())
+      t_path = path_for(objs, Messages.service_type_browser_interface())
+      d_path = path_for(objs, Messages.domain_browser_interface())
+      r_path = path_for(objs, Messages.record_browser_interface())
+
+      FakeDBus.emit_signal(
+        bus,
+        s_path,
+        Messages.service_browser_interface(),
+        "ItemNew",
+        [2, 0, "Printer", "_http._tcp", "local", 4]
+      )
+
+      FakeDBus.emit_signal(bus, s_path, Messages.service_browser_interface(), "AllForNow", [])
+
+      assert_receive {:zeroconf, ^s_ref,
+                      {:service_added,
+                       %Instance{
+                         name: "Printer",
+                         type: "_http._tcp",
+                         domain: "local",
+                         interface_index: 2
+                       }}}
+
+      assert_receive {:zeroconf, ^s_ref, :all_for_now}
+
+      FakeDBus.emit_signal(
+        bus,
+        t_path,
+        Messages.service_type_browser_interface(),
+        "ItemNew",
+        [-1, 0, "_ssh._tcp", "local", 4]
+      )
+
+      assert_receive {:zeroconf, ^t_ref, {:service_type_added, "_ssh._tcp", "local", 0}}
+
+      FakeDBus.emit_signal(
+        bus,
+        d_path,
+        Messages.domain_browser_interface(),
+        "ItemNew",
+        [3, 0, "example.local", 4]
+      )
+
+      assert_receive {:zeroconf, ^d_ref, {:domain_added, "example.local", 3}}
+
+      FakeDBus.emit_signal(
+        bus,
+        r_path,
+        Messages.record_browser_interface(),
+        "ItemNew",
+        [2, 0, "host.local", 1, 16, [3, ?a, ?=, ?1], 4]
+      )
+
+      assert_receive {:zeroconf, ^r_ref,
+                      {:record_added,
+                       %Record{
+                         name: "host.local",
+                         type: :txt,
+                         class: :in,
+                         rdata: <<3, "a=1">>,
+                         interface_index: 2
+                       }}}
+
+      Enum.each([s_ref, t_ref, d_ref, r_ref], &assert(:ok == Zeroconf.cancel(zc, &1)))
+      assert FakeDBus.active_objects(bus) == %{}
+    end
+
+    test "resolve_service streams IP tuples lazily and cancels HostNameResolver on Enum.take(1)" do
+      {bus, zc} =
+        start_zeroconf(
+          bus_opts: [
+            scripts: %{
+              {:on_start, Messages.service_resolver_interface()} => [
+                {:signals,
+                 [
+                   {"Found",
+                    [
+                      2,
+                      0,
+                      "Web",
+                      "_http._tcp",
+                      "local",
+                      "web.local",
+                      0,
+                      "",
+                      8080,
+                      [~c"version=1", ~c"tls"],
+                      4
+                    ]}
+                 ]}
+              ],
+              {:on_start, Messages.host_name_resolver_interface()} => [
+                {:signals,
+                 [
+                   {"Found", [2, 0, "web.local", 0, "192.168.1.50", 4]},
+                   {"Found", [2, 1, "web.local", 1, "fe80::1", 4]}
+                 ]}
+              ]
+            }
+          ]
+        )
+
+      inst = %Instance{name: "Web", type: "_http._tcp", domain: "local", interface_index: 2}
+
+      assert {:ok, %Service{host: "web.local", port: 8080, txt: [{"version", "1"}, "tls"]} = svc} =
+               Zeroconf.resolve_service(zc, inst, timeout: 100)
+
+      # Stream is lazy: HostNameResolver not started yet
+      assert FakeDBus.active_objects(bus) == %{}
+
+      # Enum.take(1) returns the first IP tuple and cancels the HostNameResolver immediately
+      assert [{192, 168, 1, 50}] = Enum.take(svc.addresses, 1)
+      assert FakeDBus.active_objects(bus) == %{}
+    end
+
+    test "resolve_host collects IPv4/IPv6 tuples and returns [] on timeout" do
+      {bus, zc} =
+        start_zeroconf(
+          bus_opts: [
+            scripts: %{
+              {:on_start, Messages.host_name_resolver_interface()} => [
+                {:signals,
+                 [
+                   {"Found", [2, 0, "web.local", 0, "192.168.1.50", 4]},
+                   {"Found", [2, 0, "web.local", 0, "192.168.1.50", 4]},
+                   {"Found", [2, 1, "web.local", 1, "fe80::1", 4]}
+                 ]}
+              ]
+            }
+          ]
+        )
+
+      ips = Zeroconf.resolve_host(zc, "web.local", timeout: 30) |> Enum.to_list()
+      assert ips == [{192, 168, 1, 50}, {0xFE80, 0, 0, 0, 0, 0, 0, 1}]
+      assert FakeDBus.active_objects(bus) == %{}
+
+      # Timeout with no results yields empty list
+      assert [] = Zeroconf.resolve_host(zc, "missing.local", timeout: 20) |> Enum.to_list()
+      assert FakeDBus.active_objects(bus) == %{}
+    end
+
+    test "resolve_address performs reverse lookup with AVAHI_PROTO_UNSPEC and reconfirm_record returns :unsupported" do
+      {bus, zc} = start_zeroconf()
+
+      assert {:ok, "resolved.local"} = Zeroconf.resolve_address(zc, {192, 168, 1, 50})
+      assert {:ok, "resolved.local"} = Zeroconf.resolve_address(zc, {0xFE80, 0, 0, 0, 0, 0, 0, 1})
+
+      trace = FakeDBus.trace(bus)
+
+      assert Enum.any?(trace, fn
+               {:call, %{member: "ResolveAddress", args: [-1, -1, "192.168.1.50", 0]}} -> true
+               _ -> false
+             end)
+
+      assert Enum.any?(trace, fn
+               {:call, %{member: "ResolveAddress", args: [-1, -1, "fe80::1", 0]}} -> true
+               _ -> false
+             end)
+
+      rec = %Record{name: "host.local", type: :a, rdata: <<192, 168, 1, 50>>}
+      assert {:error, %Error{reason: :unsupported}} = Zeroconf.reconfirm_record(zc, rec)
+    end
+
+    test "watch_record preserves numeric RR types outside Zeroconf.Record.rr_type() atoms (e.g. HINFO=13)" do
+      {bus, zc} = start_zeroconf()
+
+      assert {:ok, ref} = Zeroconf.watch_record(zc, "host.local", 13)
+      r_path = path_for(FakeDBus.active_objects(bus), Messages.record_browser_interface())
+
+      FakeDBus.emit_signal(
+        bus,
+        r_path,
+        Messages.record_browser_interface(),
+        "ItemNew",
+        [2, 0, "host.local", 1, 13, [3, ?C, ?P, ?U, 2, ?O, ?S], 4]
+      )
+
+      assert_receive {:zeroconf, ^ref,
+                      {:record_added,
+                       %Record{name: "host.local", type: 13, class: :in, interface_index: 2} = rec}}
+
+      # Returned struct passes Zeroconf.Server's own Record validation (e.g. reconfirm_record / register_record)
+      assert {:error, %Error{reason: :unsupported}} = Zeroconf.reconfirm_record(zc, rec)
+      assert :ok = Zeroconf.cancel(zc, ref)
+    end
+
+    test "post-establishment EntryGroup failure and collision deliver error events to owner" do
+      {bus, zc} = start_zeroconf()
+
+      assert {:ok, s_ref, %Service{}} =
+               Zeroconf.register_service(zc, name: "Web", type: "_http._tcp", port: 4000)
+
+      assert {:ok, a_ref} = Zeroconf.register_alias(zc, "alias.local", {192, 168, 1, 50})
+
+      [s_path, a_path] = FakeDBus.active_objects(bus) |> Map.keys() |> Enum.sort()
+
+      FakeDBus.emit_signal(
+        bus,
+        s_path,
+        Messages.entry_group_interface(),
+        "StateChanged",
+        [Flags.entry_group_failure(), "daemon error"]
+      )
+
+      assert_receive {:zeroconf, ^s_ref, {:error, %Error{reason: :daemon_error}}}
+
+      FakeDBus.emit_signal(
+        bus,
+        a_path,
+        Messages.entry_group_interface(),
+        "StateChanged",
+        [Flags.entry_group_collision(), "late conflict"]
+      )
+
+      assert_receive {:zeroconf, ^a_ref, {:error, %Error{reason: :collision}}}
+      assert FakeDBus.active_objects(bus) == %{}
+    end
+
+    test "stalled commit times out cleanly through Zeroconf.register_service without leaking EntryGroup" do
+      {bus, zc} =
+        start_zeroconf(bus_opts: [auto_establish?: false], backend_opts: [call_timeout: 30])
+
+      assert {:error, %Error{reason: :timeout}} =
+               Zeroconf.register_service(zc, name: "Stalled", type: "_http._tcp", port: 4000)
+
+      assert FakeDBus.active_objects(bus) == %{}
+    end
+
+    test "invalid backend_opts return structured %Zeroconf.Error{reason: :invalid_option}" do
+      Process.flag(:trap_exit, true)
+      {:ok, bus} = FakeDBus.start_link()
+
+      for bad_opts <- [
+            [dbus: nil],
+            [dbus: FakeDBus, dbus_opts: :bad],
+            [dbus: FakeDBus, dbus_opts: [bus: bus], call_timeout: -1],
+            [dbus: FakeDBus, dbus_opts: [bus: bus], max_retries: -1],
+            [dbus: FakeDBus, dbus_opts: [bus: bus], watch_daemon: :bad]
+          ] do
+        assert {:error, %Error{reason: :invalid_option}} =
+                 Zeroconf.start_link(backend: Zeroconf.Avahi, backend_opts: bad_opts)
+      end
+    end
+
+    test "owner process crash automatically cancels and frees Avahi objects" do
+      {bus, zc} = start_zeroconf()
+
+      parent = self()
+
+      owner =
+        spawn(fn ->
+          {:ok, ref} = Zeroconf.browse_services(zc, "_http._tcp")
+          send(parent, {:started, ref})
+
+          receive do
+            :die -> :ok
+          end
+        end)
+
+      assert_receive {:started, _ref}
+      assert map_size(FakeDBus.active_objects(bus)) == 1
+
+      send(owner, :die)
+
+      # Wait for :DOWN cleanup to propagate
+      wait_until(fn -> FakeDBus.active_objects(bus) == %{} end)
+    end
+
+    @tag :capture_log
+    test "fatal D-Bus disconnect flushes error events to owners and stops Zeroconf cleanly under supervision" do
+      {:ok, bus} = FakeDBus.start_link()
+
+      sup_children = [
+        {Zeroconf,
+         name: nil, backend: Zeroconf.Avahi, backend_opts: [dbus: FakeDBus, dbus_opts: [bus: bus]]}
+      ]
+
+      {:ok, sup} = Supervisor.start_link(sup_children, strategy: :one_for_one)
+      [{_, zc1, :worker, _}] = Supervisor.which_children(sup)
+      mon = Process.monitor(zc1)
+
+      {:ok, ref} = Zeroconf.browse_services(zc1, "_http._tcp")
+
+      # Trigger fatal D-Bus disconnect
+      FakeDBus.disconnect(bus, :connection_lost)
+
+      # Active owner receives {:error, %Error{reason: :disconnected}} flushed before stop
+      assert_receive {:zeroconf, ^ref, {:error, %Error{reason: :disconnected}}}
+      assert_receive {:DOWN, ^mon, :process, ^zc1, {:disconnected, :connection_lost}}
+
+      # Supervisor cleanly restarts Zeroconf with a brand-new live Avahi connection
+      wait_until(fn ->
+        case Supervisor.which_children(sup) do
+          [{_, pid, :worker, _}] when is_pid(pid) and pid != zc1 -> true
+          _ -> false
+        end
+      end)
+
+      [{_, zc2, :worker, _}] = Supervisor.which_children(sup)
+      assert {:ok, ref2} = Zeroconf.browse_services(zc2, "_http._tcp")
+      assert :ok = Zeroconf.cancel(zc2, ref2)
+      Supervisor.stop(sup)
+    end
+  end
+
+  defp path_for(objects, interface) do
+    {path, _} = Enum.find(objects, fn {_path, obj} -> obj.interface == interface end)
+    path
+  end
+
+  defp wait_until(pred, attempts \\ 50)
+  defp wait_until(_pred, 0), do: flunk("condition not met in time")
+
+  defp wait_until(pred, attempts) do
+    if pred.() do
+      :ok
+    else
+      Process.sleep(5)
+      wait_until(pred, attempts - 1)
+    end
   end
 end
