@@ -559,6 +559,269 @@ defmodule Zeroconf.AvahiTest do
     end
   end
 
+  describe "non-blocking pending requests (C8)" do
+    test "stalled infinite reverse lookup never blocks browse, events, cancel, or owner-death cleanup" do
+      {bus, zc} = start_zeroconf()
+      parent = self()
+
+      FakeDBus.set_script(bus, "ResolveAddress", [{:stall, parent}])
+
+      # 1. Start a browser in process A.
+      owner_a =
+        spawn(fn ->
+          {:ok, ref} = Zeroconf.browse_services(zc, "_http._tcp")
+          send(parent, {:browse_a_started, ref})
+
+          receive do
+            {:zeroconf, ^ref, event} -> send(parent, {:browse_a_event, event})
+          end
+
+          receive do
+            :exit -> :ok
+          end
+        end)
+
+      assert_receive {:browse_a_started, _ref_a}
+      path_a = path_for(FakeDBus.active_objects(bus), Messages.service_browser_interface())
+
+      # 2. Start an unanswered reverse lookup with timeout: :infinity in process B.
+      caller_b =
+        spawn(fn ->
+          send(parent, :lookup_b_starting)
+          res = Zeroconf.resolve_address(zc, {192, 168, 1, 50}, timeout: :infinity)
+          send(parent, {:lookup_b_result, res})
+        end)
+
+      assert_receive :lookup_b_starting
+      assert_receive {:fake_dbus_stalled_call, call_ref, conn_id, avahi_server_pid, tok}
+      assert map_size(FakeDBus.active_calls(bus)) == 1
+
+      # 3. While B is stalled, another owner can browse, receive events, and cancel.
+      assert {:ok, ref_c} = Zeroconf.browse_services(zc, "_ssh._tcp")
+
+      path_c =
+        FakeDBus.active_objects(bus)
+        |> Enum.find_value(fn {p, obj} ->
+          if obj.interface == Messages.service_browser_interface() and p != path_a, do: p
+        end)
+
+      FakeDBus.emit_signal(
+        bus,
+        path_c,
+        Messages.service_browser_interface(),
+        "ItemNew",
+        [2, 0, "Box", "_ssh._tcp", "local", 4]
+      )
+
+      assert_receive {:zeroconf, ^ref_c,
+                      {:service_added, %Instance{name: "Box", type: "_ssh._tcp"}}}
+
+      assert :ok = Zeroconf.cancel(zc, ref_c)
+      refute Map.has_key?(FakeDBus.active_objects(bus), path_c)
+
+      # Process A also receives events while B is stalled.
+      FakeDBus.emit_signal(
+        bus,
+        path_a,
+        Messages.service_browser_interface(),
+        "ItemNew",
+        [2, 0, "Web", "_http._tcp", "local", 4]
+      )
+
+      assert_receive {:browse_a_event, {:service_added, %Instance{name: "Web"}}}
+
+      # 4. Exit both B and A; both pending reverse lookup and browse clean up promptly.
+      Process.exit(caller_b, :kill)
+      Process.exit(owner_a, :kill)
+
+      wait_until(fn ->
+        FakeDBus.active_calls(bus) == %{} and FakeDBus.active_objects(bus) == %{}
+      end)
+
+      assert Enum.any?(FakeDBus.trace(bus), &match?({:cancel_call, ^call_ref}, &1))
+
+      # Late D-Bus call reply after cancellation is harmless.
+      FakeDBus.send_late_call_reply(
+        bus,
+        conn_id,
+        avahi_server_pid,
+        tok,
+        {:ok, [-1, -1, 0, "192.168.1.50", "late.local", 0]}
+      )
+
+      # 5. A third call completes immediately without timing out.
+      assert {:ok, "resolved.local"} = Zeroconf.resolve_address(zc, {192, 168, 1, 51})
+      assert :sys.get_state(zc).pending == %{}
+      assert :sys.get_state(zc).backend_state.pending == %{}
+    end
+
+    test "stalled infinite resolve_service frees ServiceResolver on caller death and ignores late Found" do
+      {bus, zc} = start_zeroconf()
+      parent = self()
+      inst = %Instance{name: "Slow", type: "_http._tcp", domain: "local", interface_index: 2}
+
+      caller =
+        spawn(fn ->
+          send(parent, :resolve_starting)
+          Zeroconf.resolve_service(zc, inst, timeout: :infinity)
+        end)
+
+      assert_receive :resolve_starting
+
+      wait_until(fn ->
+        Enum.any?(FakeDBus.active_objects(bus), fn {_p, obj} ->
+          obj.interface == Messages.service_resolver_interface()
+        end)
+      end)
+
+      resolver_path =
+        path_for(FakeDBus.active_objects(bus), Messages.service_resolver_interface())
+
+      # While ServiceResolver is stalled, another owner can browse and cancel.
+      assert {:ok, browse_ref} = Zeroconf.browse_services(zc, "_ipp._tcp")
+      assert :ok = Zeroconf.cancel(zc, browse_ref)
+
+      # Kill caller -> ServiceResolver is freed cleanly.
+      Process.exit(caller, :kill)
+      wait_until(fn -> FakeDBus.active_objects(bus) == %{} end)
+
+      # Late Found signal on the freed path is harmless.
+      FakeDBus.emit_signal(
+        bus,
+        resolver_path,
+        Messages.service_resolver_interface(),
+        "Found",
+        [2, 0, "Slow", "_http._tcp", "local", "slow.local", 0, "", 8080, [], 4]
+      )
+
+      assert {:ok, ref_after} = Zeroconf.browse_services(zc, "_http._tcp")
+      assert :ok = Zeroconf.cancel(zc, ref_after)
+      assert :sys.get_state(zc).pending == %{}
+      assert :sys.get_state(zc).backend_state.pending == %{}
+    end
+
+    test "concurrent pending registrations and lookups complete out of order" do
+      {bus, zc} = start_zeroconf(bus_opts: [auto_establish?: false])
+      parent = self()
+      owner = self()
+
+      FakeDBus.set_script(bus, "ResolveAddress", [{:stall, parent}])
+
+      t_reg =
+        Task.async(fn ->
+          Zeroconf.register_service(zc,
+            name: "AsyncSvc",
+            type: "_http._tcp",
+            port: 4000,
+            owner: owner
+          )
+        end)
+
+      wait_until(fn ->
+        Enum.any?(FakeDBus.active_objects(bus), fn {_p, obj} ->
+          obj.interface == Messages.entry_group_interface()
+        end)
+      end)
+
+      eg_path = path_for(FakeDBus.active_objects(bus), Messages.entry_group_interface())
+
+      t_addr =
+        Task.async(fn -> Zeroconf.resolve_address(zc, {192, 168, 1, 70}, timeout: 2_000) end)
+
+      assert_receive {:fake_dbus_stalled_call, call_ref, _cid, _pid, _tok}
+
+      # Complete ResolveAddress before EntryGroup establishes.
+      assert :ok =
+               FakeDBus.reply_call(
+                 bus,
+                 call_ref,
+                 {:ok, [-1, -1, 0, "192.168.1.70", "fast.local", 0]}
+               )
+
+      assert {:ok, "fast.local"} = Task.await(t_addr, 2_000)
+
+      # Now establish EntryGroup.
+      FakeDBus.emit_signal(
+        bus,
+        eg_path,
+        Messages.entry_group_interface(),
+        "StateChanged",
+        [Flags.entry_group_established(), ""]
+      )
+
+      assert {:ok, svc_ref, %Service{name: "AsyncSvc"}} = Task.await(t_reg, 2_000)
+      assert :ok = Zeroconf.cancel(zc, svc_ref)
+      assert FakeDBus.active_objects(bus) == %{}
+    end
+
+    test "finite resolve_address timeout cancels call and ignores late reply" do
+      {bus, zc} = start_zeroconf()
+      parent = self()
+
+      FakeDBus.set_script(bus, "ResolveAddress", [{:stall, parent}])
+
+      assert {:error, %Error{reason: :timeout}} =
+               Zeroconf.resolve_address(zc, {192, 168, 1, 88}, timeout: 30)
+
+      assert_receive {:fake_dbus_stalled_call, _call_ref, conn_id, avahi_server_pid, tok}
+      wait_until(fn -> FakeDBus.active_calls(bus) == %{} end)
+
+      # Late reply after timeout is ignored harmlessly.
+      FakeDBus.send_late_call_reply(
+        bus,
+        conn_id,
+        avahi_server_pid,
+        tok,
+        {:ok, [-1, -1, 0, "192.168.1.88", "late.local", 0]}
+      )
+
+      assert :sys.get_state(zc).pending == %{}
+      assert :sys.get_state(zc).backend_state.pending == %{}
+    end
+
+    @tag :capture_log
+    test "D-Bus disconnect retires all pending requests once with :disconnected" do
+      Process.flag(:trap_exit, true)
+      {bus, zc} = start_zeroconf(bus_opts: [auto_establish?: false])
+      mon = Process.monitor(zc)
+      parent = self()
+
+      FakeDBus.set_script(bus, "ResolveAddress", [{:stall, parent}])
+
+      t_addr =
+        Task.async(fn -> Zeroconf.resolve_address(zc, {192, 168, 1, 50}, timeout: :infinity) end)
+
+      assert_receive {:fake_dbus_stalled_call, _call_ref, _cid, _pid, _tok}
+
+      t_reg =
+        Task.async(fn ->
+          Zeroconf.register_service(zc, name: "Drop", type: "_http._tcp", port: 4000)
+        end)
+
+      wait_until(fn ->
+        Enum.any?(FakeDBus.active_objects(bus), fn {_p, obj} ->
+          obj.interface == Messages.entry_group_interface()
+        end)
+      end)
+
+      inst = %Instance{name: "DropSvc", type: "_http._tcp", domain: "local", interface_index: 0}
+      t_res = Task.async(fn -> Zeroconf.resolve_service(zc, inst, timeout: :infinity) end)
+
+      wait_until(fn ->
+        Enum.any?(FakeDBus.active_objects(bus), fn {_p, obj} ->
+          obj.interface == Messages.service_resolver_interface()
+        end)
+      end)
+
+      FakeDBus.disconnect(bus, :connection_lost)
+
+      assert {:error, %Error{reason: :disconnected}} = Task.await(t_addr, 2_000)
+      assert {:error, %Error{reason: :disconnected}} = Task.await(t_reg, 2_000)
+      assert {:error, %Error{reason: :disconnected}} = Task.await(t_res, 2_000)
+      assert_receive {:DOWN, ^mon, :process, ^zc, {:disconnected, :connection_lost}}
+    end
+  end
+
   defp path_for(objects, interface) do
     {path, _} = Enum.find(objects, fn {_path, obj} -> obj.interface == interface end)
     path

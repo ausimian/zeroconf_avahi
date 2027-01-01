@@ -313,4 +313,19 @@ defmodule Zeroconf.Avahi.DBus.RebusTest do
                RebusAdapter.connect(address: missing, timeout: 100, match_timeout: :infinity)
     end
   end
+
+  describe "async call message classification and cancellation" do
+    test "classifies {:rebus_call_reply, token, result} and cancels worker pids cleanly" do
+      conn = %{pid: self(), mon_ref: make_ref(), match_timeout: 5_000}
+
+      assert {:call_reply, 42, {:ok, ["host.local"]}} =
+               RebusAdapter.handle_msg(conn, {:rebus_call_reply, 42, {:ok, ["host.local"]}})
+
+      worker = spawn(fn -> Process.sleep(:infinity) end)
+      mon = Process.monitor(worker)
+      assert :ok = RebusAdapter.cancel_call(conn, worker)
+      assert_receive {:DOWN, ^mon, :process, ^worker, :killed}
+      assert :ok = RebusAdapter.cancel_call(conn, :not_a_pid)
+    end
+  end
 end

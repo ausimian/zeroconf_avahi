@@ -80,16 +80,25 @@ defmodule Zeroconf.Avahi do
           | :record_browser
           | :host_name_resolver
 
+  @type pending_kind ::
+          {:register_service, String.t()}
+          | :register_alias
+          | :register_record
+          | :resolve_service_meta
+          | :resolve_address
+
   @type state :: %__MODULE__{
           server: pid(),
           call_timeout: timeout(),
-          active_handles: %{optional(Server.handle_id()) => handle_kind()}
+          active_handles: %{optional(Server.handle_id()) => handle_kind()},
+          pending: %{optional(Server.handle_id()) => pending_kind()}
         }
 
   defstruct [
     :server,
     call_timeout: @default_call_timeout,
-    active_handles: %{}
+    active_handles: %{},
+    pending: %{}
   ]
 
   # ---------------------------------------------------------------------------
@@ -161,20 +170,11 @@ defmodule Zeroconf.Avahi do
     reg_opts = [auto_rename: auto_rename, timeout: state.call_timeout]
     gen_timeout = call_timeout_with_grace(state.call_timeout)
 
-    case safe_call(fn -> Server.register_service(state.server, spec, reg_opts, gen_timeout) end) do
-      {:ok, handle_id, {:service, est}} ->
-        service = %Service{
-          name: est.name,
-          type: est.type,
-          domain: normalize_domain(est.domain, domain),
-          subtypes: est.subtypes,
-          host: empty_to_nil(est.host),
-          port: est.port,
-          txt: est.txt,
-          interface_index: Flags.index_from_interface(est.interface)
-        }
-
-        {:ok, handle_id, service, put_handle(state, handle_id, :service)}
+    case safe_call(fn ->
+           Server.start_register_service(state.server, spec, reg_opts, gen_timeout)
+         end) do
+      {:ok, token} ->
+        {:pending, token, put_pending(state, token, {:register_service, domain})}
 
       {:error, :collision} ->
         {:error, :collision, state}
@@ -209,9 +209,11 @@ defmodule Zeroconf.Avahi do
     reg_opts = [timeout: state.call_timeout]
     gen_timeout = call_timeout_with_grace(state.call_timeout)
 
-    case safe_call(fn -> Server.register_alias(state.server, spec, reg_opts, gen_timeout) end) do
-      {:ok, handle_id, {:alias, _est}} ->
-        {:ok, handle_id, put_handle(state, handle_id, :alias)}
+    case safe_call(fn ->
+           Server.start_register_alias(state.server, spec, reg_opts, gen_timeout)
+         end) do
+      {:ok, token} ->
+        {:pending, token, put_pending(state, token, :register_alias)}
 
       {:error, :collision} ->
         {:error, :collision, state}
@@ -250,9 +252,11 @@ defmodule Zeroconf.Avahi do
     reg_opts = [timeout: state.call_timeout]
     gen_timeout = call_timeout_with_grace(state.call_timeout)
 
-    case safe_call(fn -> Server.register_record(state.server, spec, reg_opts, gen_timeout) end) do
-      {:ok, handle_id, {:record, _est}} ->
-        {:ok, handle_id, put_handle(state, handle_id, :record)}
+    case safe_call(fn ->
+           Server.start_register_record(state.server, spec, reg_opts, gen_timeout)
+         end) do
+      {:ok, token} ->
+        {:pending, token, put_pending(state, token, :register_record)}
 
       {:error, :collision} ->
         {:error, :collision, state}
@@ -387,27 +391,11 @@ defmodule Zeroconf.Avahi do
       timeout: timeout
     }
 
-    gen_timeout = call_timeout_with_grace(timeout)
+    gen_timeout = call_timeout_with_grace(state.call_timeout)
 
-    case safe_call(fn -> Server.resolve_service_meta(state.server, params, gen_timeout) end) do
-      {:ok, found} ->
-        case found.txt |> normalize_found_txt() |> Txt.decode_entries() do
-          {:ok, txt} ->
-            service = %Service{
-              name: found.name,
-              type: found.type,
-              domain: found.domain,
-              host: empty_to_nil(found.host),
-              port: found.port,
-              txt: txt,
-              interface_index: Flags.index_from_interface(found.interface)
-            }
-
-            {:ok, service, state}
-
-          {:error, %Error{} = err} ->
-            {:error, err, state}
-        end
+    case safe_call(fn -> Server.start_resolve_service_meta(state.server, params, gen_timeout) end) do
+      {:ok, token} ->
+        {:pending, token, put_pending(state, token, :resolve_service_meta)}
 
       {:error, reason} ->
         {:error, to_error(reason), state}
@@ -427,11 +415,14 @@ defmodule Zeroconf.Avahi do
       timeout: timeout
     }
 
-    gen_timeout = call_timeout_with_grace(timeout)
+    gen_timeout = call_timeout_with_grace(state.call_timeout)
 
-    case safe_call(fn -> Server.resolve_address(state.server, params, gen_timeout) end) do
-      {:ok, %{name: hostname}} -> {:ok, hostname, state}
-      {:error, reason} -> {:error, to_error(reason), state}
+    case safe_call(fn -> Server.start_resolve_address(state.server, params, gen_timeout) end) do
+      {:ok, token} ->
+        {:pending, token, put_pending(state, token, :resolve_address)}
+
+      {:error, reason} ->
+        {:error, to_error(reason), state}
     end
   end
 
@@ -443,14 +434,38 @@ defmodule Zeroconf.Avahi do
   end
 
   @impl Zeroconf.Backend
+  def cancel_pending(token, %__MODULE__{} = state) do
+    case Map.pop(state.pending, token) do
+      {nil, _pending} ->
+        {:ok, state}
+
+      {_kind, next_pending} ->
+        gen_timeout = call_timeout_with_grace(state.call_timeout)
+        _ = safe_call(fn -> Server.cancel_pending(state.server, token, gen_timeout) end)
+        {:ok, %{state | pending: next_pending}}
+    end
+  end
+
+  @impl Zeroconf.Backend
   def handle_info({:avahi_disconnected, reason}, %__MODULE__{} = state) do
     events = disconnect_events(state.active_handles, reason)
-    {:stop, {:disconnected, reason}, events, %{state | active_handles: %{}}}
+    {:stop, {:disconnected, reason}, events, %{state | active_handles: %{}, pending: %{}}}
   end
 
   def handle_info({:EXIT, server_pid, reason}, %__MODULE__{server: server_pid} = state) do
     events = disconnect_events(state.active_handles, reason)
-    {:stop, {:disconnected, reason}, events, %{state | active_handles: %{}}}
+    {:stop, {:disconnected, reason}, events, %{state | active_handles: %{}, pending: %{}}}
+  end
+
+  def handle_info({:avahi_pending_reply, token, raw_result}, %__MODULE__{} = state) do
+    case Map.pop(state.pending, token) do
+      {nil, _pending} ->
+        maybe_cancel_late_registration(state, raw_result)
+        {:ok, [], state}
+
+      {kind, next_pending} ->
+        translate_pending_reply(%{state | pending: next_pending}, token, kind, raw_result)
+    end
   end
 
   def handle_info({:avahi_event, handle_id, raw_event}, %__MODULE__{} = state) do
@@ -477,8 +492,85 @@ defmodule Zeroconf.Avahi do
   def terminate(_reason, _state), do: :ok
 
   # ---------------------------------------------------------------------------
-  # Event translation
+  # Pending reply & event translation
   # ---------------------------------------------------------------------------
+
+  defp translate_pending_reply(
+         state,
+         token,
+         {:register_service, domain},
+         {:ok, handle_id, {:service, est}}
+       ) do
+    service = %Service{
+      name: est.name,
+      type: est.type,
+      domain: normalize_domain(est.domain, domain),
+      subtypes: est.subtypes,
+      host: empty_to_nil(est.host),
+      port: est.port,
+      txt: est.txt,
+      interface_index: Flags.index_from_interface(est.interface)
+    }
+
+    {:ok, [{:pending_reply, token, {:ok, handle_id, service}}],
+     put_handle(state, handle_id, :service)}
+  end
+
+  defp translate_pending_reply(state, token, :register_alias, {:ok, handle_id, {:alias, _est}}) do
+    {:ok, [{:pending_reply, token, {:ok, handle_id}}], put_handle(state, handle_id, :alias)}
+  end
+
+  defp translate_pending_reply(state, token, :register_record, {:ok, handle_id, {:record, _est}}) do
+    {:ok, [{:pending_reply, token, {:ok, handle_id}}], put_handle(state, handle_id, :record)}
+  end
+
+  defp translate_pending_reply(state, token, :resolve_service_meta, {:ok, found}) do
+    result =
+      case found.txt |> normalize_found_txt() |> Txt.decode_entries() do
+        {:ok, txt} ->
+          service = %Service{
+            name: found.name,
+            type: found.type,
+            domain: found.domain,
+            host: empty_to_nil(found.host),
+            port: found.port,
+            txt: txt,
+            interface_index: Flags.index_from_interface(found.interface)
+          }
+
+          {:ok, service}
+
+        {:error, %Error{} = err} ->
+          {:error, err}
+      end
+
+    {:ok, [{:pending_reply, token, result}], state}
+  end
+
+  defp translate_pending_reply(state, token, :resolve_address, {:ok, %{name: hostname}}) do
+    {:ok, [{:pending_reply, token, {:ok, hostname}}], state}
+  end
+
+  defp translate_pending_reply(state, token, kind, {:error, :collision})
+       when kind in [:register_alias, :register_record] or elem(kind, 0) == :register_service do
+    {:ok, [{:pending_reply, token, {:error, :collision}}], state}
+  end
+
+  defp translate_pending_reply(state, token, _kind, {:error, reason}) do
+    {:ok, [{:pending_reply, token, {:error, to_error(reason)}}], state}
+  end
+
+  defp maybe_cancel_late_registration(state, {:ok, handle_id, _registration}) do
+    gen_timeout = call_timeout_with_grace(state.call_timeout)
+    _ = safe_call(fn -> Server.cancel(state.server, handle_id, gen_timeout) end)
+    :ok
+  end
+
+  defp maybe_cancel_late_registration(_state, _other), do: :ok
+
+  defp put_pending(state, token, kind) do
+    %{state | pending: Map.put(state.pending, token, kind)}
+  end
 
   defp translate_handle_event(state, handle_id, _kind, {:error, reason}) do
     err = to_error(reason)

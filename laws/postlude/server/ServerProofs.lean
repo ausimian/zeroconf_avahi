@@ -47,6 +47,8 @@ def serverStruct
     (.atom "max_retries", .integer 5),
     (.atom "name_owner_match", .atom "nil"),
     (.atom "next_id", .integer 1),
+    (.atom "pending_call_order", .nil),
+    (.atom "pending_calls", .map []),
     (.atom "server_state_match", .atom "nil"),
     (.atom "service_resolver_match", .atom "nil"),
     (.atom "dbus", dbus),
