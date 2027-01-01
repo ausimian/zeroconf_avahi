@@ -29,10 +29,12 @@ defmodule Zeroconf.Avahi do
       a conflicting unicast PTR when `enable-wide-area=yes` (for example,
       Docker's embedded DNS on a user-defined bridge network).
     * **Loopback** (`127.0.0.0/8`, `::1`) and **link-local**
-      (`169.254.0.0/16`, `fe80::/10`) addresses pass `flags = 0`, matching
-      `zeroconf_bonjour`'s RFC 6762 §3 exception (where `mDNSResponder` resolves
-      those zones locally or over mDNS, and `fe80::1` on `lo0` requires
-      `flags = 0`).
+      (`169.254.0.0/16`, `fe80::/10`) addresses pass `flags = 0`. RFC 6762 §4
+      defines link-local reverse mapping (`254.169.in-addr.arpa` and
+      `fe80::/10` under `ip6.arpa`) over mDNS (and `fe80::1` on macOS `lo0`
+      requires `flags = 0`). Passing `flags = 0` for loopback is a
+      `zeroconf_bonjour` compatibility decision rather than an RFC 6762 §3
+      requirement.
 
   > #### Note on `avahi-daemon` with `enable-wide-area=yes`
   >
@@ -41,7 +43,8 @@ defmodule Zeroconf.Avahi do
   > on loopback (`127.0.0.1`, `::1`, returning e.g. `"localhost"` with
   > `AVAHI_LOOKUP_RESULT_WIDE_AREA`) and unassigned link-local addresses. With
   > `enable-wide-area=no`, both `flags = 0` and `flags = 2` resolve loopback via
-  > mDNS.
+  > mDNS only when loopback is published and not excluded by daemon interface
+  > filters (such as `allow-interfaces`).
   """
 
   @behaviour Zeroconf.Backend

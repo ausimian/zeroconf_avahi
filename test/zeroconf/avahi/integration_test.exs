@@ -296,42 +296,37 @@ defmodule Zeroconf.Avahi.IntegrationTest do
       # Verify ordinary LAN IPv4 (and any non-link-local IPv6 address for this host)
       # resolves to the mDNS hostname even when flags = 0 returns a conflicting
       # wide-area unicast PTR (e.g., Docker embedded DNS with enable-wide-area=yes).
+      # Set ZEROCONF_AVAHI_EXPECT_UNICAST_CONFLICT=1 in wide-area conflict test
+      # environments to fail if no tested LAN IP exposes a distinct unicast PTR.
       lan_ips =
         [host_ip | discover_global_ipv6_ips(zc, host_name)]
         |> Enum.uniq()
 
-      for ip <- lan_ips do
-        assert {:ok, mc_reply} = raw_resolve_address(ip, mc_flag)
-        assert matches_host?(mc_reply.name, host_name)
+      saw_conflict? =
+        Enum.reduce(lan_ips, false, fn ip, acc ->
+          assert {:ok, mc_reply} = raw_resolve_address(ip, mc_flag)
+          assert matches_host?(mc_reply.name, host_name)
 
-        result_flags = Flags.decode_lookup_result_flags(mc_reply.flags)
-        assert :multicast in result_flags
+          result_flags = Flags.decode_lookup_result_flags(mc_reply.flags)
+          assert :multicast in result_flags
 
-        assert {:ok, reversed} = Zeroconf.resolve_address(zc, ip, timeout: @resolve_timeout)
-        assert matches_host?(reversed, host_name)
+          assert {:ok, reversed} = Zeroconf.resolve_address(zc, ip, timeout: @resolve_timeout)
+          assert matches_host?(reversed, host_name)
 
-        case raw_resolve_address(ip, 0) do
-          {:ok, default_reply} ->
-            default_result_flags = Flags.decode_lookup_result_flags(default_reply.flags)
+          conflict? = check_wide_area_conflict(ip, host_name, reversed)
+          acc or conflict?
+        end)
 
-            if :wide_area in default_result_flags and
-                 not matches_host?(default_reply.name, host_name) do
-              refute String.downcase(reversed) == String.downcase(default_reply.name)
-            end
-
-          {:error, _reason} ->
-            :ok
-        end
+      if System.get_env("ZEROCONF_AVAHI_EXPECT_UNICAST_CONFLICT") in ["1", "true", "yes"] do
+        assert saw_conflict?,
+               "expected at least one LAN IP in #{inspect(lan_ips)} to return a distinct " <>
+                 "wide-area unicast PTR under flags = 0"
       end
 
-      # Loopback IPv4 uses flags = 0; with enable-wide-area=yes Avahi may return
-      # "localhost" via wide-area DNS, while with enable-wide-area=no it returns
-      # the local mDNS hostname.
-      assert {:ok, loopback} =
-               Zeroconf.resolve_address(zc, {127, 0, 0, 1}, timeout: @resolve_timeout)
-
-      assert matches_host?(loopback, host_name) or
-               String.downcase(loopback) in ["localhost", "localhost.localdomain"]
+      # Loopback IPv4 uses flags = 0; compare against an independent raw flags = 0
+      # D-Bus lookup so the test stays valid across wide-area and interface-filter
+      # configurations (e.g., enable-wide-area=no with allow-interfaces=eth0).
+      assert_loopback_matches_raw_lookup(zc, {127, 0, 0, 1})
     end
 
     test "explicit cancel/2 and owner-process crash both free EntryGroup resources for re-registration" do
@@ -486,6 +481,49 @@ defmodule Zeroconf.Avahi.IntegrationTest do
       RebusTransport.close(conn)
     end
   end
+
+  defp check_wide_area_conflict(ip, host_name, reversed) do
+    case raw_resolve_address(ip, 0) do
+      {:ok, default_reply} ->
+        default_result_flags = Flags.decode_lookup_result_flags(default_reply.flags)
+
+        if :wide_area in default_result_flags and
+             not matches_host?(default_reply.name, host_name) do
+          refute String.downcase(reversed) == String.downcase(default_reply.name)
+          true
+        else
+          false
+        end
+
+      {:error, _reason} ->
+        false
+    end
+  end
+
+  defp assert_loopback_matches_raw_lookup(zc, ip) do
+    case raw_resolve_address(ip, 0) do
+      {:ok, raw_reply} ->
+        assert {:ok, loopback} = Zeroconf.resolve_address(zc, ip, timeout: @resolve_timeout)
+        assert String.downcase(loopback) == String.downcase(raw_reply.name)
+
+      {:error, raw_reason} ->
+        assert {:error, %Error{reason: err_reason}} =
+                 Zeroconf.resolve_address(zc, ip, timeout: @resolve_timeout)
+
+        if loopback_timeout_reason?(raw_reason) do
+          assert err_reason in [:timeout, :daemon_error]
+        else
+          assert err_reason == :daemon_error
+        end
+    end
+  end
+
+  defp loopback_timeout_reason?(:timeout), do: true
+
+  defp loopback_timeout_reason?({:dbus_error, {"org.freedesktop.Avahi.TimeoutError", _}}),
+    do: true
+
+  defp loopback_timeout_reason?(_other), do: false
 
   defp wait_for_service_and_all_for_now(ref, expected_name, expected_type) do
     deadline = System.monotonic_time(:millisecond) + @receive_timeout
