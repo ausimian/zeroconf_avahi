@@ -512,16 +512,16 @@ defmodule Zeroconf.Avahi do
       interface_index: Flags.index_from_interface(est.interface)
     }
 
-    {:ok, [{:pending_reply, token, {:ok, handle_id, service}}],
+    {:ok, [{:pending_reply, token, {:service_registered, handle_id, service}}],
      put_handle(state, handle_id, :service)}
   end
 
   defp translate_pending_reply(state, token, :register_alias, {:ok, handle_id, {:alias, _est}}) do
-    {:ok, [{:pending_reply, token, {:ok, handle_id}}], put_handle(state, handle_id, :alias)}
+    {:ok, [{:pending_reply, token, {:handle, handle_id}}], put_handle(state, handle_id, :alias)}
   end
 
   defp translate_pending_reply(state, token, :register_record, {:ok, handle_id, {:record, _est}}) do
-    {:ok, [{:pending_reply, token, {:ok, handle_id}}], put_handle(state, handle_id, :record)}
+    {:ok, [{:pending_reply, token, {:handle, handle_id}}], put_handle(state, handle_id, :record)}
   end
 
   defp translate_pending_reply(state, token, :resolve_service_meta, {:ok, found}) do
@@ -538,7 +538,7 @@ defmodule Zeroconf.Avahi do
             interface_index: Flags.index_from_interface(found.interface)
           }
 
-          {:ok, service}
+          {:value, service}
 
         {:error, %Error{} = err} ->
           {:error, err}
@@ -548,7 +548,7 @@ defmodule Zeroconf.Avahi do
   end
 
   defp translate_pending_reply(state, token, :resolve_address, {:ok, %{name: hostname}}) do
-    {:ok, [{:pending_reply, token, {:ok, hostname}}], state}
+    {:ok, [{:pending_reply, token, {:value, hostname}}], state}
   end
 
   defp translate_pending_reply(state, token, kind, {:error, :collision})
