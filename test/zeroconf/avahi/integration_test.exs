@@ -217,6 +217,8 @@ defmodule Zeroconf.Avahi.IntegrationTest do
 
       assert renamed_name != svc_name
       assert String.starts_with?(renamed_name, svc_name)
+      refute_receive {^ref2, {:service_renamed, _}}, 100
+      assert :ok = Zeroconf.update_service_txt(zc, ref2, [{"renamed", "true"}])
 
       assert :ok = Zeroconf.cancel(zc, ref2)
       assert :ok = Zeroconf.cancel(zc, ref1)

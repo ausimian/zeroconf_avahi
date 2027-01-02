@@ -203,7 +203,7 @@ defmodule Zeroconf.Avahi.Machine.EntryGroup do
     do: {state, [{:reply, {:error, :already_committed}}]}
 
   defp step_registering(state, {:state_changed, :established, _error}) do
-    {%{state | phase: :established}, [{:notify, {:established, state.registration}}]}
+    {%{state | phase: :established, retries: 0}, [{:notify, {:established, state.registration}}]}
   end
 
   defp step_registering(state, {:state_changed, :collision, _error}), do: handle_collision(state)
