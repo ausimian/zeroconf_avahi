@@ -518,26 +518,19 @@ defmodule Zeroconf.Avahi do
 
   @impl Zeroconf.Backend
   def cancel(handle_id, %__MODULE__{} = state) do
-    gen_timeout = call_timeout_with_grace(state.call_timeout)
-
     case Map.fetch(state.active_handles, handle_id) do
       {:ok, {:host_watch, %{children: children}}} ->
-        cancel_server_handles(state.server, Map.keys(children), gen_timeout)
+        Enum.each(Map.keys(children), fn child_id ->
+          :ok = Server.cancel_async(state.server, child_id)
+        end)
+
         {:ok, delete_host_watch(state, handle_id, children)}
 
       _other ->
-        cancel_server_handle(state.server, handle_id, gen_timeout)
+        gen_timeout = call_timeout_with_grace(state.call_timeout)
+        _ = safe_call(fn -> Server.cancel(state.server, handle_id, gen_timeout) end)
         {:ok, delete_handle(state, handle_id)}
     end
-  end
-
-  defp cancel_server_handles(server, child_ids, gen_timeout) do
-    Enum.each(child_ids, &cancel_server_handle(server, &1, gen_timeout))
-  end
-
-  defp cancel_server_handle(server, handle_id, gen_timeout) do
-    _ = safe_call(fn -> Server.cancel(server, handle_id, gen_timeout) end)
-    :ok
   end
 
   @impl Zeroconf.Backend

@@ -2428,7 +2428,9 @@ defmodule Zeroconf.AvahiTest do
       FakeDBus.emit_signal(bus, path_a, iface, "AllForNow", [])
 
       assert_receive {:zeroconf, ^ref, {:address_added, {172, 20, 0, 10}, 3}}
-      # Must NOT emit :all_for_now yet because AAAA browser has not finished.
+      # None of the malformed ItemNew payloads above produced an event, and
+      # :all_for_now must wait until the AAAA browser also finishes.
+      refute_received {:zeroconf, ^ref, {:address_added, _, _}}
       refute_receive {:zeroconf, ^ref, :all_for_now}, 30
 
       # Emit IPv6 address (with interface -1 -> 0) and AllForNow on AAAA browser.
@@ -2464,7 +2466,17 @@ defmodule Zeroconf.AvahiTest do
       FakeDBus.emit_signal(bus, path_a, iface, "AllForNow", [])
       refute_receive {:zeroconf, ^ref, :all_for_now}, 20
 
-      # ItemRemove preserves interface_index for both IPv4 and IPv6.
+      # ItemRemove preserves interface_index for both IPv4 and IPv6 and ignores malformed rdata.
+      FakeDBus.emit_signal(bus, path_a, iface, "ItemRemove", [
+        3,
+        0,
+        "dual.local",
+        1,
+        1,
+        [10, 0, 1],
+        4
+      ])
+
       FakeDBus.emit_signal(
         bus,
         path_a,
@@ -2484,6 +2496,8 @@ defmodule Zeroconf.AvahiTest do
       assert_receive {:zeroconf, ^ref, {:address_removed, {172, 20, 0, 10}, 3}}
 
       assert_receive {:zeroconf, ^ref, {:address_removed, {0xFD00, 0x0A10, 0, 0, 0, 0, 0, 2}, 3}}
+      refute_received {:zeroconf, ^ref, {:address_added, _, _}}
+      refute_received {:zeroconf, ^ref, {:address_removed, _, _}}
 
       assert :ok = Zeroconf.cancel(zc, ref)
       assert_clean_server_state(bus, zc, avahi_server)
@@ -2642,20 +2656,7 @@ defmodule Zeroconf.AvahiTest do
       avahi_server1 = :sys.get_state(zc1).backend_state.server
 
       FakeDBus.set_script(bus1, "RecordBrowserPrepare", [
-        {:callback,
-         fn _call, st ->
-           id = st.next_obj_id
-           path = "/Client0/RecordBrowser#{id}"
-           [{conn_id, _owner}] = Map.to_list(st.connections)
-
-           obj = %{
-             conn_id: conn_id,
-             interface: Messages.record_browser_interface(),
-             started?: false
-           }
-
-           {{:ok, [path]}, %{st | next_obj_id: id + 1, objects: Map.put(st.objects, path, obj)}}
-         end},
+        {:callback, fn _call, st -> allocate_record_browser(st) end},
         {:reply,
          {:error, {:dbus_error, {"org.freedesktop.Avahi.Failure", "aaaa prepare failed"}}}}
       ])
@@ -2703,20 +2704,7 @@ defmodule Zeroconf.AvahiTest do
       avahi_server1 = :sys.get_state(zc1).backend_state.server
 
       FakeDBus.set_script(bus1, "RecordBrowserPrepare", [
-        {:callback,
-         fn _call, st ->
-           id = st.next_obj_id
-           path = "/Client0/RecordBrowser#{id}"
-           [{conn_id, _owner}] = Map.to_list(st.connections)
-
-           obj = %{
-             conn_id: conn_id,
-             interface: Messages.record_browser_interface(),
-             started?: false
-           }
-
-           {{:ok, [path]}, %{st | next_obj_id: id + 1, objects: Map.put(st.objects, path, obj)}}
-         end},
+        {:callback, fn _call, st -> allocate_record_browser(st) end},
         {:callback,
          fn _call, st ->
            send(parent, {:aaaa_prepare_blocked, self()})
@@ -2725,17 +2713,7 @@ defmodule Zeroconf.AvahiTest do
              :continue -> :ok
            end
 
-           id = st.next_obj_id
-           path = "/Client0/RecordBrowser#{id}"
-           [{conn_id, _owner}] = Map.to_list(st.connections)
-
-           obj = %{
-             conn_id: conn_id,
-             interface: Messages.record_browser_interface(),
-             started?: false
-           }
-
-           {{:ok, [path]}, %{st | next_obj_id: id + 1, objects: Map.put(st.objects, path, obj)}}
+           allocate_record_browser(st)
          end}
       ])
 
@@ -2765,20 +2743,7 @@ defmodule Zeroconf.AvahiTest do
       avahi_server2 = :sys.get_state(zc2).backend_state.server
 
       FakeDBus.set_script(bus2, "RecordBrowserPrepare", [
-        {:callback,
-         fn _call, st ->
-           id = st.next_obj_id
-           path = "/Client0/RecordBrowser#{id}"
-           [{conn_id, _owner}] = Map.to_list(st.connections)
-
-           obj = %{
-             conn_id: conn_id,
-             interface: Messages.record_browser_interface(),
-             started?: false
-           }
-
-           {{:ok, [path]}, %{st | next_obj_id: id + 1, objects: Map.put(st.objects, path, obj)}}
-         end},
+        {:callback, fn _call, st -> allocate_record_browser(st) end},
         {:callback,
          fn _call, st ->
            send(parent, {:aaaa_prepare_blocked_2, self()})
@@ -2787,17 +2752,7 @@ defmodule Zeroconf.AvahiTest do
              :continue -> :ok
            end
 
-           id = st.next_obj_id
-           path = "/Client0/RecordBrowser#{id}"
-           [{conn_id, _owner}] = Map.to_list(st.connections)
-
-           obj = %{
-             conn_id: conn_id,
-             interface: Messages.record_browser_interface(),
-             started?: false
-           }
-
-           {{:ok, [path]}, %{st | next_obj_id: id + 1, objects: Map.put(st.objects, path, obj)}}
+           allocate_record_browser(st)
          end}
       ])
 
@@ -2921,14 +2876,7 @@ defmodule Zeroconf.AvahiTest do
       parent = self()
 
       FakeDBus.set_script(bus2, "RecordBrowserPrepare", [
-        {:callback,
-         fn _call, st ->
-           id = st.next_obj_id
-           path = "/Client0/RecordBrowser#{id}"
-           [{conn_id, _owner}] = Map.to_list(st.connections)
-           obj = %{conn_id: conn_id, interface: iface, started?: false}
-           {{:ok, [path]}, %{st | next_obj_id: id + 1, objects: Map.put(st.objects, path, obj)}}
-         end},
+        {:callback, fn _call, st -> allocate_record_browser(st) end},
         {:callback,
          fn _call, st ->
            send(parent, {:second_prepare_entered, self()})
@@ -2937,11 +2885,7 @@ defmodule Zeroconf.AvahiTest do
              :continue -> :ok
            end
 
-           id = st.next_obj_id
-           path = "/Client0/RecordBrowser#{id}"
-           [{conn_id, _owner}] = Map.to_list(st.connections)
-           obj = %{conn_id: conn_id, interface: iface, started?: false}
-           {{:ok, [path]}, %{st | next_obj_id: id + 1, objects: Map.put(st.objects, path, obj)}}
+           allocate_record_browser(st)
          end}
       ])
 
@@ -3024,6 +2968,47 @@ defmodule Zeroconf.AvahiTest do
       assert_clean_server_state(bus2, zc2, avahi_server2)
       assert {:error, :not_found} = Zeroconf.cancel(zc2, ref)
     end
+
+    test "cancelling a dual-stack :any watch returns immediately without accumulating per-child Free() waits" do
+      {bus, zc} = start_zeroconf(backend_opts: [call_timeout: 500])
+      avahi_server = :sys.get_state(zc).backend_state.server
+
+      assert {:ok, ref} = Zeroconf.Server.watch_host(zc, "slow-free.local", family: :any)
+      assert map_size(FakeDBus.active_objects(bus)) == 2
+
+      slow_free = fn %{path: path}, st ->
+        Process.sleep(150)
+        {{:ok, []}, %{st | objects: Map.delete(st.objects, path)}}
+      end
+
+      FakeDBus.set_script(bus, "Free", [{:callback, slow_free}, {:callback, slow_free}])
+
+      t0 = System.monotonic_time(:millisecond)
+      assert :ok = Zeroconf.cancel(zc, ref)
+      elapsed = System.monotonic_time(:millisecond) - t0
+
+      # Combined Free() time is ~300ms, yet Zeroconf.cancel/2 returns immediately via cancel_async.
+      assert elapsed < 100
+      assert {:error, :not_found} = Zeroconf.cancel(zc, ref)
+
+      # Both RecordBrowsers finish freeing cleanly on Avahi.Server with zero leaked objects or matches.
+      assert_clean_server_state(bus, zc, avahi_server)
+      assert count_free_calls(bus) == 2
+    end
+  end
+
+  defp allocate_record_browser(st) do
+    id = st.next_obj_id
+    path = "/Client0/RecordBrowser#{id}"
+    [{conn_id, _owner}] = Map.to_list(st.connections)
+
+    obj = %{
+      conn_id: conn_id,
+      interface: Messages.record_browser_interface(),
+      started?: false
+    }
+
+    {{:ok, [path]}, %{st | next_obj_id: id + 1, objects: Map.put(st.objects, path, obj)}}
   end
 
   defp count_free_calls(bus) do
