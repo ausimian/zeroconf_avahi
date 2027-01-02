@@ -581,6 +581,1038 @@ defmodule Zeroconf.Avahi.ServerTest do
       :ok = Server.stop(server)
     end
 
+    test "cancel_pending during watcher and EntryGroup setup with infinite deadline frees objects and emits no reply" do
+      parent = self()
+      {bus, server} = start_server(sink: self(), watch_daemon: false, call_timeout: :infinity)
+
+      # 1. Cancel watcher mid-ServiceBrowserPrepare while deadline is :infinity.
+      FakeDBus.set_script(bus, "ServiceBrowserPrepare", [
+        {:callback,
+         fn _call, st ->
+           send(parent, {:prepare_entered, self()})
+
+           receive do
+             :continue -> :ok
+           end
+
+           id = st.next_obj_id
+           path = "/Client0/ServiceBrowser#{id}"
+           [{conn_id, _owner}] = Map.to_list(st.connections)
+
+           obj = %{
+             conn_id: conn_id,
+             interface: Messages.service_browser_interface(),
+             started?: false
+           }
+
+           updated = %{st | next_obj_id: id + 1, objects: Map.put(st.objects, path, obj)}
+           {{:ok, [path]}, updated}
+         end}
+      ])
+
+      tok1 = make_ref()
+
+      :ok =
+        Server.start_watcher(server, tok1, :service_browser, %{
+          type: "_http._tcp",
+          deadline: :infinity
+        })
+
+      assert_receive {:prepare_entered, bus_pid1}
+      :ok = Server.cancel_pending_async(server, tok1)
+      send(bus_pid1, :continue)
+
+      st1 = :sys.get_state(server)
+      assert st1.handles == %{}
+      assert st1.by_path == %{}
+      assert st1.by_token == %{}
+      assert FakeDBus.active_objects(bus) == %{}
+      assert FakeDBus.active_matches(bus) == %{}
+      refute_receive {:avahi_pending_reply, ^tok1, _}, 50
+
+      # 2. Cancel registration mid-AddService while deadline is :infinity.
+      FakeDBus.set_script(bus, "AddService", [
+        {:callback,
+         fn _call, st ->
+           send(parent, {:add_service_entered, self()})
+
+           receive do
+             :continue -> :ok
+           end
+
+           {{:ok, []}, st}
+         end}
+      ])
+
+      tok2 = make_ref()
+      :ok = Server.start_register_service(server, tok2, @service_spec, deadline: :infinity)
+
+      assert_receive {:add_service_entered, bus_pid2}
+      :ok = Server.cancel_pending_async(server, tok2)
+      send(bus_pid2, :continue)
+
+      st2 = :sys.get_state(server)
+      assert st2.handles == %{}
+      assert st2.by_path == %{}
+      assert st2.by_token == %{}
+      assert FakeDBus.active_objects(bus) == %{}
+      assert FakeDBus.active_matches(bus) == %{}
+      refute Enum.any?(FakeDBus.trace(bus), &match?({:call, %{member: "Commit"}}, &1))
+      refute_receive {:avahi_pending_reply, ^tok2, _}, 50
+
+      :ok = Server.stop(server)
+    end
+
+    test "object-creation calls never clip transport timeout below call_timeout and disconnect on genuine transport timeout" do
+      defmodule TimeoutEnforcingDBus do
+        @behaviour Zeroconf.Avahi.DBus
+        alias Zeroconf.Avahi.Test.FakeDBus
+
+        @impl true
+        def connect(opts) do
+          with {:ok, inner} <- FakeDBus.connect(opts) do
+            {:ok, %{inner: inner, delays: Keyword.get(opts, :delays, %{})}}
+          end
+        end
+
+        @impl true
+        def close(%{inner: inner}), do: FakeDBus.close(inner)
+
+        @impl true
+        def call(%{inner: inner, delays: delays}, %{member: member} = method_call, timeout) do
+          delay = Map.get(delays, member, 0)
+          parent = self()
+          ref = make_ref()
+
+          spawn(fn ->
+            if delay > 0, do: Process.sleep(delay)
+            res = FakeDBus.call(inner, method_call, :infinity)
+            send(parent, {ref, res})
+          end)
+
+          receive do
+            {^ref, res} -> res
+          after
+            timeout -> {:error, :timeout}
+          end
+        end
+
+        @impl true
+        def add_match(%{inner: inner}, rule), do: FakeDBus.add_match(inner, rule)
+        @impl true
+        def remove_match(%{inner: inner}, ref), do: FakeDBus.remove_match(inner, ref)
+        @impl true
+        def handle_msg(%{inner: inner}, msg), do: FakeDBus.handle_msg(inner, msg)
+      end
+
+      # 1. Tight remaining deadline (15ms) with healthy call_timeout (500ms) while
+      #    ServiceBrowserPrepare / EntryGroupNew take 40ms: transport gets full call_timeout,
+      #    learns the path, immediately calls Free(), keeps connection alive, and leaks nothing.
+      {:ok, bus1} = FakeDBus.start_link()
+
+      {:ok, server1} =
+        Server.start_link(
+          dbus: TimeoutEnforcingDBus,
+          dbus_opts: [
+            bus: bus1,
+            delays: %{"ServiceBrowserPrepare" => 40, "EntryGroupNew" => 40}
+          ],
+          sink: self(),
+          call_timeout: 500,
+          watch_daemon: false
+        )
+
+      tok_b = make_ref()
+      deadline_b = System.monotonic_time(:millisecond) + 15
+
+      :ok =
+        Server.start_watcher(server1, tok_b, :service_browser, %{
+          type: "_http._tcp",
+          deadline: deadline_b
+        })
+
+      assert_receive {:avahi_pending_reply, ^tok_b, {:error, :timeout}}, 500
+      assert :sys.get_state(server1).connected?
+      assert FakeDBus.active_objects(bus1) == %{}
+      assert FakeDBus.active_matches(bus1) == %{}
+
+      tok_r = make_ref()
+      deadline_r = System.monotonic_time(:millisecond) + 15
+      :ok = Server.start_register_service(server1, tok_r, @service_spec, deadline: deadline_r)
+
+      assert_receive {:avahi_pending_reply, ^tok_r, {:error, :timeout}}, 500
+      assert :sys.get_state(server1).connected?
+      assert FakeDBus.active_objects(bus1) == %{}
+      assert FakeDBus.active_matches(bus1) == %{}
+      :ok = Server.stop(server1)
+
+      # 2. Genuine transport timeout on ServiceBrowserPrepare (delay > call_timeout):
+      #    Server closes D-Bus connection so Avahi reclaims any potentially orphaned object.
+      {:ok, bus2} = FakeDBus.start_link()
+
+      {:ok, server2} =
+        Server.start_link(
+          dbus: TimeoutEnforcingDBus,
+          dbus_opts: [bus: bus2, delays: %{"ServiceBrowserPrepare" => 80}],
+          sink: self(),
+          call_timeout: 25,
+          watch_daemon: false
+        )
+
+      tok_t1 = make_ref()
+      :ok = Server.start_watcher(server2, tok_t1, :service_browser, %{type: "_http._tcp"})
+
+      assert_receive {:avahi_disconnected, {:creation_timeout, "ServiceBrowserPrepare"}}, 500
+      assert_receive {:avahi_pending_reply, ^tok_t1, {:error, :timeout}}, 500
+      refute :sys.get_state(server2).connected?
+      Process.sleep(100)
+      assert FakeDBus.active_objects(bus2) == %{}
+      assert FakeDBus.active_matches(bus2) == %{}
+      :ok = Server.stop(server2)
+
+      # 3. Genuine transport timeout on EntryGroupNew (delay > call_timeout):
+      #    Server closes D-Bus connection and leaves zero orphaned EntryGroups.
+      {:ok, bus3} = FakeDBus.start_link()
+
+      {:ok, server3} =
+        Server.start_link(
+          dbus: TimeoutEnforcingDBus,
+          dbus_opts: [bus: bus3, delays: %{"EntryGroupNew" => 80}],
+          sink: self(),
+          call_timeout: 25,
+          watch_daemon: false
+        )
+
+      tok_t2 = make_ref()
+      :ok = Server.start_register_service(server3, tok_t2, @service_spec)
+
+      assert_receive {:avahi_disconnected, {:creation_timeout, "EntryGroupNew"}}, 500
+      assert_receive {:avahi_pending_reply, ^tok_t2, {:error, :timeout}}, 500
+      refute :sys.get_state(server3).connected?
+      Process.sleep(100)
+      assert FakeDBus.active_objects(bus3) == %{}
+      assert FakeDBus.active_matches(bus3) == %{}
+      :ok = Server.stop(server3)
+    end
+
+    test "direct synchronous calls with finite timeout reject expired queued requests on resume without leaking" do
+      {bus, server} =
+        start_server(
+          watch_daemon: false,
+          bus_opts: [
+            scripts: %{
+              {:on_start, Messages.service_browser_interface()} => [
+                {:signals, [{"AllForNow", []}]}
+              ]
+            }
+          ]
+        )
+
+      :sys.suspend(server)
+
+      try do
+        assert {:error, :timeout} = Server.browse_services(server, %{type: "_http._tcp"}, 10)
+        assert {:error, :timeout} = Server.register_service(server, @service_spec, [], 10)
+
+        assert {:error, :timeout} =
+                 Server.resolve_service_meta(
+                   server,
+                   %{name: "Web", type: "_http._tcp", domain: "local"},
+                   10
+                 )
+
+        Process.sleep(30)
+      after
+        :sys.resume(server)
+      end
+
+      st = :sys.get_state(server)
+      assert st.handles == %{}
+      assert st.by_path == %{}
+      assert st.by_match_ref == %{}
+      assert st.by_token == %{}
+      assert FakeDBus.active_objects(bus) == %{}
+      assert FakeDBus.active_matches(bus) == %{}
+
+      trace = FakeDBus.trace(bus)
+      refute Enum.any?(trace, &match?({:call, %{member: "ServiceBrowserPrepare"}}, &1))
+      refute Enum.any?(trace, &match?({:call, %{member: "EntryGroupNew"}}, &1))
+      refute Enum.any?(trace, &match?({:call, %{member: "ServiceResolverPrepare"}}, &1))
+      refute Enum.any?(trace, &match?({:call, %{member: "Start"}}, &1))
+      refute_receive {:avahi_event, _, _}, 50
+
+      :ok = Server.stop(server)
+    end
+
+    test "synchronous cancel_pending/3 waits for Free() rollback and cancelled Start() failures emit no pending reply" do
+      parent = self()
+      {bus, server} = start_server(sink: self(), watch_daemon: false, call_timeout: :infinity)
+
+      # 1. Synchronous cancel_pending/3 must NOT return :ok until Free() completes.
+      FakeDBus.set_script(bus, "ServiceBrowserPrepare", [
+        {:callback,
+         fn _call, st ->
+           send(parent, {:prepare_entered, self()})
+
+           receive do
+             :continue_prepare -> :ok
+           end
+
+           id = st.next_obj_id
+           path = "/Client0/ServiceBrowser#{id}"
+           [{conn_id, _owner}] = Map.to_list(st.connections)
+
+           obj = %{
+             conn_id: conn_id,
+             interface: Messages.service_browser_interface(),
+             started?: false
+           }
+
+           updated = %{st | next_obj_id: id + 1, objects: Map.put(st.objects, path, obj)}
+           {{:ok, [path]}, updated}
+         end}
+      ])
+
+      FakeDBus.set_script(bus, "Free", [
+        {:callback,
+         fn %{path: path}, st ->
+           send(parent, {:free_entered, self()})
+
+           receive do
+             :continue_free -> :ok
+           end
+
+           {{:ok, []}, %{st | objects: Map.delete(st.objects, path)}}
+         end}
+      ])
+
+      tok1 = make_ref()
+
+      :ok =
+        Server.start_watcher(server, tok1, :service_browser, %{
+          type: "_http._tcp",
+          deadline: :infinity
+        })
+
+      assert_receive {:prepare_entered, bus_pid1}
+      cancel_task = Task.async(fn -> Server.cancel_pending(server, tok1, 5_000) end)
+
+      # Give the sync cancel call a moment to queue in Avahi.Server's mailbox, then release Prepare.
+      Process.sleep(15)
+      send(bus_pid1, :continue_prepare)
+
+      assert_receive {:free_entered, bus_pid_free}
+      cancel_ref = cancel_task.ref
+      refute_receive {^cancel_ref, :ok}, 50
+
+      send(bus_pid_free, :continue_free)
+      assert :ok = Task.await(cancel_task, 1_000)
+      assert FakeDBus.active_objects(bus) == %{}
+      assert FakeDBus.active_matches(bus) == %{}
+      refute_receive {:avahi_pending_reply, ^tok1, _}, 50
+
+      # 2. Cancellation during a failing Start() suppresses {:avahi_pending_reply, token, {:error, _}}.
+      FakeDBus.set_script(bus, "Start", [
+        {:callback,
+         fn _call, st ->
+           send(parent, {:start_entered, self()})
+
+           receive do
+             :continue_start -> :ok
+           end
+
+           {{:error, :timeout}, st}
+         end}
+      ])
+
+      tok2 = make_ref()
+
+      :ok =
+        Server.start_watcher(server, tok2, :service_browser, %{
+          type: "_http._tcp",
+          deadline: :infinity
+        })
+
+      assert_receive {:start_entered, bus_pid2}
+      cancel_task2 = Task.async(fn -> Server.cancel_pending(server, tok2, 5_000) end)
+      Process.sleep(15)
+      send(bus_pid2, :continue_start)
+
+      assert :ok = Task.await(cancel_task2, 1_000)
+      st = :sys.get_state(server)
+      assert st.handles == %{}
+      assert st.by_path == %{}
+      assert st.by_match_ref == %{}
+      assert FakeDBus.active_objects(bus) == %{}
+      assert FakeDBus.active_matches(bus) == %{}
+      refute_receive {:avahi_pending_reply, ^tok2, _}, 50
+
+      :ok = Server.stop(server)
+    end
+
+    test "failed rollback Free() or remove_match disconnects D-Bus so no orphaned Avahi object survives" do
+      # 1. Start() completes past expiry and rollback Free() times out (without deleting object).
+      {bus1, server1} = start_server(sink: self(), watch_daemon: false)
+
+      FakeDBus.set_script(bus1, "Start", [
+        {:callback,
+         fn _call, st ->
+           Process.sleep(30)
+           {{:ok, []}, st}
+         end}
+      ])
+
+      FakeDBus.set_script(bus1, "Free", [{:reply, {:error, :timeout}}])
+
+      tok1 = make_ref()
+
+      :ok =
+        Server.start_watcher(server1, tok1, :service_browser, %{
+          type: "_http._tcp",
+          deadline: System.monotonic_time(:millisecond) + 10
+        })
+
+      assert_receive {:avahi_disconnected, {:cleanup_failed, {:free, :timeout}}}, 500
+      assert_receive {:avahi_pending_reply, ^tok1, {:error, :timeout}}, 500
+      refute :sys.get_state(server1).connected?
+      assert FakeDBus.active_objects(bus1) == %{}
+      assert FakeDBus.active_matches(bus1) == %{}
+      :ok = Server.stop(server1)
+
+      # 2. EntryGroup timeout rollback whose Free() times out also disconnects D-Bus.
+      {bus2, server2} =
+        start_server(
+          sink: self(),
+          watch_daemon: false,
+          bus_opts: [auto_establish?: false],
+          call_timeout: 25
+        )
+
+      FakeDBus.set_script(bus2, "Free", [{:reply, {:error, :timeout}}])
+
+      tok2 = make_ref()
+      :ok = Server.start_register_service(server2, tok2, @service_spec)
+
+      assert_receive {:avahi_disconnected, {:cleanup_failed, {:free, :timeout}}}, 500
+      assert_receive {:avahi_pending_reply, ^tok2, {:error, :timeout}}, 500
+      refute :sys.get_state(server2).connected?
+      assert FakeDBus.active_objects(bus2) == %{}
+      assert FakeDBus.active_matches(bus2) == %{}
+      :ok = Server.stop(server2)
+
+      # 3. Rollback remove_match failure on a live connection also disconnects D-Bus.
+      defmodule FailRemoveMatchDBus do
+        @behaviour Zeroconf.Avahi.DBus
+        alias Zeroconf.Avahi.Test.FakeDBus
+
+        @impl true
+        def connect(opts), do: FakeDBus.connect(opts)
+        @impl true
+        def close(conn), do: FakeDBus.close(conn)
+        @impl true
+        def call(conn, call, timeout), do: FakeDBus.call(conn, call, timeout)
+        @impl true
+        def add_match(conn, rule), do: FakeDBus.add_match(conn, rule)
+        @impl true
+        def remove_match(_conn, _ref), do: {:error, :remove_failed}
+        @impl true
+        def handle_msg(conn, msg), do: FakeDBus.handle_msg(conn, msg)
+      end
+
+      {:ok, bus3} = FakeDBus.start_link()
+
+      {:ok, server3} =
+        Server.start_link(
+          dbus: FailRemoveMatchDBus,
+          dbus_opts: [bus: bus3],
+          sink: self(),
+          watch_daemon: false
+        )
+
+      FakeDBus.set_script(bus3, "Start", [{:reply, {:error, :start_failed}}])
+      tok3 = make_ref()
+      :ok = Server.start_watcher(server3, tok3, :service_browser, %{type: "_http._tcp"})
+
+      assert_receive {:avahi_disconnected, {:cleanup_failed, {:remove_match, :remove_failed}}},
+                     500
+
+      assert_receive {:avahi_pending_reply, ^tok3, {:error, :start_failed}}, 500
+      refute :sys.get_state(server3).connected?
+      assert FakeDBus.active_objects(bus3) == %{}
+      assert FakeDBus.active_matches(bus3) == %{}
+      :ok = Server.stop(server3)
+    end
+
+    test "explicit :deadline is intersected with finite synchronous call budgets on suspended server" do
+      {bus, server} = start_server(watch_daemon: false)
+
+      assert {:ok, reg_id, {:service, _}} = Server.register_service(server, @service_spec)
+      far_future = System.monotonic_time(:millisecond) + 60_000
+
+      :sys.suspend(server)
+
+      try do
+        assert {:error, :timeout} =
+                 Server.browse_services(server, %{type: "_http._tcp", deadline: :infinity}, 10)
+
+        assert {:error, :timeout} =
+                 Server.browse_services(server, %{type: "_http._tcp", deadline: far_future}, 10)
+
+        assert {:error, :timeout} =
+                 Server.register_service(server, @service_spec, [deadline: :infinity], 10)
+
+        assert {:error, :timeout} =
+                 Server.resolve_service_meta(
+                   server,
+                   %{name: "Web", type: "_http._tcp", domain: "local", deadline: :infinity},
+                   10
+                 )
+
+        assert {:error, :timeout} =
+                 Server.update_service_txt(server, reg_id, [{"stale", "1"}], 10, far_future)
+
+        Process.sleep(30)
+      after
+        :sys.resume(server)
+      end
+
+      st = :sys.get_state(server)
+      assert Map.keys(st.handles) == [reg_id]
+      assert map_size(FakeDBus.active_objects(bus)) == 1
+      assert map_size(FakeDBus.active_matches(bus)) == 1
+
+      trace = FakeDBus.trace(bus)
+      refute Enum.any?(trace, &match?({:call, %{member: "ServiceBrowserPrepare"}}, &1))
+      refute Enum.any?(trace, &match?({:call, %{member: "ServiceResolverPrepare"}}, &1))
+      refute Enum.any?(trace, &match?({:call, %{member: "UpdateServiceTxt"}}, &1))
+      assert Enum.count(trace, &match?({:call, %{member: "EntryGroupNew"}}, &1)) == 1
+
+      assert :ok = Server.cancel(server, reg_id)
+      assert FakeDBus.active_objects(bus) == %{}
+      :ok = Server.stop(server)
+    end
+
+    test "queued ESTABLISHED signal processed after deadline expiry rolls back EntryGroup cleanly" do
+      {bus, server} =
+        start_server(
+          sink: self(),
+          watch_daemon: false,
+          bus_opts: [auto_establish?: false]
+        )
+
+      tok = make_ref()
+      deadline = System.monotonic_time(:millisecond) + 40
+      :ok = Server.start_register_service(server, tok, @service_spec, deadline: deadline)
+
+      wait_until(fn -> map_size(FakeDBus.active_objects(bus)) == 1 end)
+      [eg_path] = Map.keys(FakeDBus.active_objects(bus))
+
+      :sys.suspend(server)
+
+      try do
+        # Queue ESTABLISHED before the deadline expires, then wait past expiry before resuming.
+        FakeDBus.emit_signal(
+          bus,
+          eg_path,
+          Messages.entry_group_interface(),
+          "StateChanged",
+          [Flags.entry_group_established(), ""]
+        )
+
+        Process.sleep(60)
+      after
+        :sys.resume(server)
+      end
+
+      assert_receive {:avahi_pending_reply, ^tok, {:error, :timeout}}, 500
+      st = :sys.get_state(server)
+      assert st.handles == %{}
+      assert st.by_path == %{}
+      assert st.by_token == %{}
+      assert st.by_match_ref == %{}
+      assert FakeDBus.active_objects(bus) == %{}
+      assert FakeDBus.active_matches(bus) == %{}
+      assert Enum.any?(FakeDBus.trace(bus), &match?({:call, %{member: "Free"}}, &1))
+      refute_receive {:avahi_pending_reply, ^tok, _}, 50
+
+      :ok = Server.stop(server)
+    end
+
+    test "synchronous cancel_pending/3 during timeout Free() rollback or disconnected AddService emits zero stray error replies" do
+      parent = self()
+
+      # 1. Cancellation queued during timeout rollback in Free() suppresses {:error, :timeout}.
+      {bus1, server1} = start_server(sink: self(), watch_daemon: false)
+
+      FakeDBus.set_script(bus1, "Start", [
+        {:callback,
+         fn _call, st ->
+           Process.sleep(30)
+           {{:ok, []}, st}
+         end}
+      ])
+
+      FakeDBus.set_script(bus1, "Free", [
+        {:callback,
+         fn %{path: path}, st ->
+           send(parent, {:timeout_free_entered, self()})
+
+           receive do
+             :continue_free -> :ok
+           end
+
+           {{:ok, []}, %{st | objects: Map.delete(st.objects, path)}}
+         end}
+      ])
+
+      tok1 = make_ref()
+
+      :ok =
+        Server.start_watcher(server1, tok1, :service_browser, %{
+          type: "_http._tcp",
+          deadline: System.monotonic_time(:millisecond) + 10
+        })
+
+      assert_receive {:timeout_free_entered, bus_pid1}, 500
+      cancel_task1 = Task.async(fn -> Server.cancel_pending(server1, tok1, 5_000) end)
+      cancel_ref1 = cancel_task1.ref
+      refute_receive {^cancel_ref1, :ok}, 40
+
+      send(bus_pid1, :continue_free)
+      assert :ok = Task.await(cancel_task1, 1_000)
+      assert FakeDBus.active_objects(bus1) == %{}
+      assert FakeDBus.active_matches(bus1) == %{}
+      refute_receive {:avahi_pending_reply, ^tok1, _}, 50
+      :ok = Server.stop(server1)
+
+      # 2. Cancellation queued during disconnected AddService suppresses {:error, :disconnected}.
+      {bus2, server2} =
+        start_server(sink: self(), watch_daemon: false, call_timeout: :infinity)
+
+      FakeDBus.set_script(bus2, "AddService", [
+        {:callback,
+         fn _call, st ->
+           send(parent, {:add_service_entered, self()})
+
+           receive do
+             :continue_disconnect -> :ok
+           end
+
+           {{:error, :disconnected}, st}
+         end}
+      ])
+
+      tok2 = make_ref()
+      :ok = Server.start_register_service(server2, tok2, @service_spec, deadline: :infinity)
+
+      assert_receive {:add_service_entered, bus_pid2}, 500
+      cancel_task2 = Task.async(fn -> Server.cancel_pending(server2, tok2, 5_000) end)
+      Process.sleep(15)
+      send(bus_pid2, :continue_disconnect)
+
+      assert :ok = Task.await(cancel_task2, 1_000)
+      assert_receive {:avahi_disconnected, :disconnected}, 500
+      refute :sys.get_state(server2).connected?
+      assert FakeDBus.active_objects(bus2) == %{}
+      assert FakeDBus.active_matches(bus2) == %{}
+      refute_receive {:avahi_pending_reply, ^tok2, _}, 50
+      :ok = Server.stop(server2)
+    end
+
+    test "EntryGroup timeout cleanup with sync cancel_pending/3 queued during blocked Free() emits no stray timeout" do
+      parent = self()
+
+      {bus, server} =
+        start_server(
+          sink: self(),
+          watch_daemon: false,
+          bus_opts: [auto_establish?: false]
+        )
+
+      FakeDBus.set_script(bus, "Free", [
+        {:callback,
+         fn %{path: path}, st ->
+           send(parent, {:eg_timeout_free_entered, self()})
+
+           receive do
+             :continue_free -> :ok
+           end
+
+           {{:ok, []}, %{st | objects: Map.delete(st.objects, path)}}
+         end}
+      ])
+
+      tok = make_ref()
+      deadline = System.monotonic_time(:millisecond) + 25
+      :ok = Server.start_register_service(server, tok, @service_spec, deadline: deadline)
+
+      assert_receive {:eg_timeout_free_entered, bus_pid}, 500
+      cancel_task = Task.async(fn -> Server.cancel_pending(server, tok, 5_000) end)
+      cancel_ref = cancel_task.ref
+      refute_receive {^cancel_ref, :ok}, 40
+
+      send(bus_pid, :continue_free)
+      assert :ok = Task.await(cancel_task, 1_000)
+      assert FakeDBus.active_objects(bus) == %{}
+      assert FakeDBus.active_matches(bus) == %{}
+      refute_receive {:avahi_pending_reply, ^tok, _}, 50
+      :ok = Server.stop(server)
+    end
+
+    test "resolver remove_match failure during explicit cancel or timeout emits zero duplicate or cancelled replies" do
+      defmodule FailResolverRemoveMatchDBus do
+        @behaviour Zeroconf.Avahi.DBus
+        alias Zeroconf.Avahi.Test.FakeDBus
+
+        @impl true
+        def connect(opts), do: FakeDBus.connect(opts)
+        @impl true
+        def close(conn), do: FakeDBus.close(conn)
+        @impl true
+        def call(conn, call, timeout), do: FakeDBus.call(conn, call, timeout)
+        @impl true
+        def add_match(conn, rule), do: FakeDBus.add_match(conn, rule)
+        @impl true
+        def remove_match(_conn, _ref), do: {:error, :remove_match_failed}
+        @impl true
+        def handle_msg(conn, msg), do: FakeDBus.handle_msg(conn, msg)
+      end
+
+      # 1. Explicit cancel_pending/3 on active ServiceResolver with failing remove_match:
+      #    disconnects cleanly, returns :ok, and emits ZERO stray {:error, :disconnected}.
+      {:ok, bus1} = FakeDBus.start_link()
+
+      {:ok, server1} =
+        Server.start_link(
+          dbus: FailResolverRemoveMatchDBus,
+          dbus_opts: [bus: bus1],
+          sink: self(),
+          watch_daemon: false
+        )
+
+      tok1 = make_ref()
+
+      :ok =
+        Server.start_resolve_service_meta(server1, tok1, %{
+          name: "Web",
+          type: "_http._tcp",
+          domain: "local",
+          deadline: :infinity
+        })
+
+      wait_until(fn -> map_size(FakeDBus.active_objects(bus1)) == 1 end)
+
+      assert :ok = Server.cancel_pending(server1, tok1, 5_000)
+
+      assert_receive {:avahi_disconnected,
+                      {:cleanup_failed, {:remove_match, :remove_match_failed}}},
+                     500
+
+      refute :sys.get_state(server1).connected?
+      assert FakeDBus.active_objects(bus1) == %{}
+      assert FakeDBus.active_matches(bus1) == %{}
+      refute_receive {:avahi_pending_reply, ^tok1, _}, 50
+      :ok = Server.stop(server1)
+
+      # 2. ServiceResolver timeout with failing remove_match:
+      #    disconnects cleanly and emits ONLY {:error, :timeout} (no duplicate :disconnected).
+      {:ok, bus2} = FakeDBus.start_link()
+
+      {:ok, server2} =
+        Server.start_link(
+          dbus: FailResolverRemoveMatchDBus,
+          dbus_opts: [bus: bus2],
+          sink: self(),
+          watch_daemon: false
+        )
+
+      tok2 = make_ref()
+
+      :ok =
+        Server.start_resolve_service_meta(server2, tok2, %{
+          name: "Web",
+          type: "_http._tcp",
+          domain: "local",
+          deadline: System.monotonic_time(:millisecond) + 25
+        })
+
+      assert_receive {:avahi_disconnected,
+                      {:cleanup_failed, {:remove_match, :remove_match_failed}}},
+                     500
+
+      assert_receive {:avahi_pending_reply, ^tok2, {:error, :timeout}}, 500
+      refute_receive {:avahi_pending_reply, ^tok2, _}, 50
+      refute :sys.get_state(server2).connected?
+      assert FakeDBus.active_objects(bus2) == %{}
+      assert FakeDBus.active_matches(bus2) == %{}
+      :ok = Server.stop(server2)
+    end
+
+    test "cancelled queued start_watcher after disconnect and cancelled ResolveAddress timeout emit zero stray replies" do
+      parent = self()
+
+      # 1. Queued start_watcher arriving after disconnect with cancel_pending/3 queued behind it.
+      {bus1, server1} = start_server(sink: self(), watch_daemon: false)
+      FakeDBus.disconnect(bus1, :closed)
+      assert_receive {:avahi_disconnected, :closed}, 500
+      refute :sys.get_state(server1).connected?
+
+      tok1 = make_ref()
+      :sys.suspend(server1)
+      :ok = Server.start_watcher(server1, tok1, :service_browser, %{type: "_http._tcp"})
+      cancel_task1 = Task.async(fn -> Server.cancel_pending(server1, tok1, 5_000) end)
+      Process.sleep(15)
+      :sys.resume(server1)
+
+      assert :ok = Task.await(cancel_task1, 1_000)
+      refute_receive {:avahi_pending_reply, ^tok1, _}, 50
+      :ok = Server.stop(server1)
+
+      # 2. ResolveAddress expiring during start_call with blocking cancel_call and sync cancel_pending/3.
+      defmodule BlockingCancelCallDBus do
+        @behaviour Zeroconf.Avahi.DBus
+        alias Zeroconf.Avahi.Test.FakeDBus
+
+        @impl true
+        def connect(opts) do
+          with {:ok, inner} <- FakeDBus.connect(opts) do
+            {:ok, %{inner: inner, test_pid: Keyword.fetch!(opts, :test_pid)}}
+          end
+        end
+
+        @impl true
+        def close(%{inner: inner}), do: FakeDBus.close(inner)
+        @impl true
+        def call(%{inner: inner}, call, timeout), do: FakeDBus.call(inner, call, timeout)
+        @impl true
+        def add_match(%{inner: inner}, rule), do: FakeDBus.add_match(inner, rule)
+        @impl true
+        def remove_match(%{inner: inner}, ref), do: FakeDBus.remove_match(inner, ref)
+        @impl true
+        def handle_msg(%{inner: inner}, msg), do: FakeDBus.handle_msg(inner, msg)
+
+        @impl true
+        def start_call(%{inner: inner}, call, timeout, tok) do
+          Process.sleep(30)
+          FakeDBus.start_call(inner, call, timeout, tok)
+        end
+
+        @impl true
+        def cancel_call(%{inner: inner, test_pid: test_pid}, ref) do
+          send(test_pid, {:cancel_call_entered, self()})
+
+          receive do
+            :continue_cancel_call -> :ok
+          end
+
+          FakeDBus.cancel_call(inner, ref)
+        end
+      end
+
+      {:ok, bus2} = FakeDBus.start_link()
+      FakeDBus.set_script(bus2, "ResolveAddress", [{:stall, parent}])
+
+      {:ok, server2} =
+        Server.start_link(
+          dbus: BlockingCancelCallDBus,
+          dbus_opts: [bus: bus2, test_pid: parent],
+          sink: self(),
+          watch_daemon: false
+        )
+
+      tok2 = make_ref()
+
+      :ok =
+        Server.start_resolve_address(server2, tok2, %{
+          address: "192.168.1.50",
+          deadline: System.monotonic_time(:millisecond) + 10
+        })
+
+      assert_receive {:cancel_call_entered, worker_pid}, 500
+      cancel_task2 = Task.async(fn -> Server.cancel_pending(server2, tok2, 5_000) end)
+      cancel_ref2 = cancel_task2.ref
+      refute_receive {^cancel_ref2, :ok}, 40
+
+      send(worker_pid, :continue_cancel_call)
+      assert :ok = Task.await(cancel_task2, 1_000)
+      assert FakeDBus.active_calls(bus2) == %{}
+      refute_receive {:avahi_pending_reply, ^tok2, _}, 50
+      :ok = Server.stop(server2)
+    end
+
+    test "queued ResolveAddress success processed after deadline expiry returns :timeout instead of :ok" do
+      parent = self()
+
+      # 1. Async start_call/4 transport path: 200ms deadline, 2_000ms call budget.
+      {bus1, server1} = start_server(sink: self(), watch_daemon: false)
+      FakeDBus.set_script(bus1, "ResolveAddress", [{:stall, parent}])
+
+      deadline1 = System.monotonic_time(:millisecond) + 200
+
+      task1 =
+        Task.async(fn ->
+          Server.resolve_address(
+            server1,
+            %{address: "192.168.1.50", deadline: deadline1},
+            2_000
+          )
+        end)
+
+      assert_receive {:fake_dbus_stalled_call, call_ref, _cid, _pid, _tok}, 500
+
+      :sys.suspend(server1)
+
+      try do
+        assert :ok =
+                 FakeDBus.reply_call(
+                   bus1,
+                   call_ref,
+                   {:ok, [-1, -1, 0, "192.168.1.50", "late.local", 0]}
+                 )
+
+        Process.sleep(230)
+      after
+        :sys.resume(server1)
+      end
+
+      assert {:error, :timeout} = Task.await(task1, 2_000)
+      assert :sys.get_state(server1).pending_calls == %{}
+      :ok = Server.stop(server1)
+
+      # 2. Sync-only transport path (without start_call/4): same expiry check on queued worker reply.
+      defmodule DelayedSyncResolveDBus do
+        @behaviour Zeroconf.Avahi.DBus
+        alias Zeroconf.Avahi.Test.FakeDBus
+
+        @impl true
+        def connect(opts), do: FakeDBus.connect(opts)
+        @impl true
+        def close(conn), do: FakeDBus.close(conn)
+
+        @impl true
+        def call(conn, %{member: "ResolveAddress"} = call, timeout) do
+          FakeDBus.call(conn, call, timeout)
+        end
+
+        def call(conn, call, timeout), do: FakeDBus.call(conn, call, timeout)
+
+        @impl true
+        def add_match(conn, rule), do: FakeDBus.add_match(conn, rule)
+        @impl true
+        def remove_match(conn, ref), do: FakeDBus.remove_match(conn, ref)
+        @impl true
+        def handle_msg(conn, msg), do: FakeDBus.handle_msg(conn, msg)
+      end
+
+      {:ok, bus2} = FakeDBus.start_link()
+
+      FakeDBus.set_script(bus2, "ResolveAddress", [
+        {:callback,
+         fn %{args: [iface, proto, addr, flags]}, st ->
+           send(parent, {:sync_resolve_entered, self()})
+
+           receive do
+             :continue_sync_resolve -> :ok
+           end
+
+           {{:ok, [iface, proto, proto, addr, "late-sync.local", flags]}, st}
+         end}
+      ])
+
+      {:ok, server2} =
+        Server.start_link(
+          dbus: DelayedSyncResolveDBus,
+          dbus_opts: [bus: bus2],
+          sink: self(),
+          watch_daemon: false
+        )
+
+      deadline2 = System.monotonic_time(:millisecond) + 200
+
+      task2 =
+        Task.async(fn ->
+          Server.resolve_address(
+            server2,
+            %{address: "192.168.1.51", deadline: deadline2},
+            2_000
+          )
+        end)
+
+      assert_receive {:sync_resolve_entered, bus_pid2}, 500
+      :sys.suspend(server2)
+
+      try do
+        send(bus_pid2, :continue_sync_resolve)
+        Process.sleep(230)
+      after
+        :sys.resume(server2)
+      end
+
+      assert {:error, :timeout} = Task.await(task2, 2_000)
+      assert :sys.get_state(server2).pending_calls == %{}
+      :ok = Server.stop(server2)
+    end
+
+    test "failed cleanup of unpublished EntryGroup with default sink emits no stray avahi_event while preserving established handle notifications" do
+      # 1. Pending EntryGroup cancellation with failed Free() (default sink: nil):
+      #    cancel_pending/3 returns :ok, existing established handle gets {:error, :disconnected},
+      #    and caller receives ZERO {:avahi_event, unpublished_id, _} messages.
+      {bus1, server1} =
+        start_server(watch_daemon: false, bus_opts: [auto_establish?: false])
+
+      FakeDBus.set_script(bus1, "Commit", [
+        {:callback,
+         fn %{path: path}, st ->
+           send_state(st, path, Flags.entry_group_established(), "")
+           {{:ok, []}, st}
+         end}
+      ])
+
+      assert {:ok, est_id, {:service, _}} =
+               Server.register_service(server1, %{@service_spec | name: "Established"})
+
+      # Start an unpublished pending EntryGroup owned by self() and make its Free() time out.
+      tok = make_ref()
+
+      :ok =
+        Server.start_register_service(
+          server1,
+          tok,
+          %{@service_spec | name: "Unpublished"},
+          deadline: :infinity
+        )
+
+      wait_until(fn -> map_size(FakeDBus.active_objects(bus1)) == 2 end)
+      FakeDBus.set_script(bus1, "Free", [{:reply, {:error, :timeout}}])
+
+      assert :ok = Server.cancel_pending(server1, tok, 5_000)
+      assert_receive {:avahi_event, ^est_id, {:error, :disconnected}}, 500
+      refute_receive {:avahi_event, _, _}, 50
+      refute_receive {:avahi_pending_reply, ^tok, _}, 50
+      refute :sys.get_state(server1).connected?
+      assert FakeDBus.active_objects(bus1) == %{}
+      assert FakeDBus.active_matches(bus1) == %{}
+      :ok = Server.stop(server1)
+
+      # 2. Pending synchronous EntryGroup registration timeout with failed Free() (default sink: nil):
+      #    caller receives {:error, :timeout} and ZERO {:avahi_event, unpublished_id, _} messages.
+      {bus2, server2} =
+        start_server(
+          watch_daemon: false,
+          bus_opts: [auto_establish?: false],
+          call_timeout: 25
+        )
+
+      FakeDBus.set_script(bus2, "Free", [{:reply, {:error, :timeout}}])
+
+      assert {:error, :timeout} = Server.register_service(server2, @service_spec)
+      refute_receive {:avahi_event, _, _}, 50
+      refute :sys.get_state(server2).connected?
+      assert FakeDBus.active_objects(bus2) == %{}
+      assert FakeDBus.active_matches(bus2) == %{}
+      :ok = Server.stop(server2)
+    end
+
     test "ignores malformed signals and frees browser on Failure signal" do
       {bus, server} = start_server()
       {:ok, id} = Server.browse_domains(server, %{browser_type: Flags.domain_browser_browse()})
