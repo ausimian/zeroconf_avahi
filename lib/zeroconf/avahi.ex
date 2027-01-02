@@ -160,7 +160,7 @@ defmodule Zeroconf.Avahi do
           | :record_browser
 
   @type handle_kind ::
-          {:service, Service.t()}
+          {:service, Service.t(), non_neg_integer()}
           | :alias
           | :record
           | watcher_kind()
@@ -329,17 +329,23 @@ defmodule Zeroconf.Avahi do
     gen_timeout = remaining_ms_with_grace(deadline, @pending_timeout_grace)
 
     case safe_call(fn ->
-           Server.update_service_txt(state.server, handle_id, txt, gen_timeout, deadline)
+           Server.update_service_txt_versioned(
+             state.server,
+             handle_id,
+             txt,
+             gen_timeout,
+             deadline
+           )
          end) do
-      :ok -> {:ok, update_service_handle_txt(state, handle_id, txt)}
+      {:ok, ver} -> {:ok, update_service_handle_txt(state, handle_id, txt, ver)}
       {:error, reason} -> {:error, to_error(reason), state}
     end
   end
 
-  defp update_service_handle_txt(state, handle_id, txt) do
+  defp update_service_handle_txt(state, handle_id, txt, ver) do
     case Map.fetch(state.active_handles, handle_id) do
-      {:ok, {:service, %Service{} = service}} ->
-        put_handle(state, handle_id, {:service, %{service | txt: txt}})
+      {:ok, {:service, %Service{} = service, current_ver}} when ver > current_ver ->
+        put_handle(state, handle_id, {:service, %{service | txt: txt}, ver})
 
       _other ->
         state
@@ -683,7 +689,7 @@ defmodule Zeroconf.Avahi do
     service = build_registered_service(est, domain)
 
     {:ok, [{:pending_reply, token, {:service_registered, handle_id, service}}],
-     put_handle(state, handle_id, {:service, service})}
+     put_handle(state, handle_id, {:service, service, 0})}
   end
 
   defp translate_pending_reply(state, token, :register_alias, {:ok, handle_id, {:alias, _est}}) do
@@ -1098,9 +1104,16 @@ defmodule Zeroconf.Avahi do
   defp translate_handle_event(
          state,
          handle_id,
-         {:service, %Service{} = service},
-         {:service_renamed, est}
+         {:service, %Service{} = service, current_ver},
+         {:service_renamed, est, ver}
        ) do
+    {next_txt, next_ver} =
+      if ver >= current_ver do
+        {est.txt, ver}
+      else
+        {service.txt, current_ver}
+      end
+
     updated = %{
       service
       | name: est.name,
@@ -1109,11 +1122,12 @@ defmodule Zeroconf.Avahi do
         subtypes: est.subtypes,
         host: empty_to_nil(est.host),
         port: est.port,
+        txt: next_txt,
         interface_index: Flags.index_from_interface(est.interface)
     }
 
     {:ok, [{:event, handle_id, {:service_renamed, updated}}],
-     put_handle(state, handle_id, {:service, updated})}
+     put_handle(state, handle_id, {:service, updated, next_ver})}
   end
 
   defp translate_handle_event(state, handle_id, :service_browser, {:item_new, item}) do

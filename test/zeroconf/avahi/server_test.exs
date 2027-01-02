@@ -346,7 +346,7 @@ defmodule Zeroconf.Avahi.ServerTest do
       assert {:ok, id, {:service, %{name: "My App #2", txt: [{"version", "1"}, "tls"]}}} =
                Server.register_service(server, @service_spec, auto_rename: true)
 
-      refute_receive {:avahi_event, ^id, {:service_renamed, _}}, 50
+      refute_receive {:avahi_event, ^id, {:service_renamed, _, _}}, 50
 
       [path] = Map.keys(FakeDBus.active_objects(bus))
 
@@ -378,7 +378,7 @@ defmodule Zeroconf.Avahi.ServerTest do
                          port: 4000,
                          txt: [{"version", "2"}],
                          subtypes: ["_admin"]
-                       }}}
+                       }, 1}}
 
       # Handle remains active and UpdateServiceTxt uses the new name "My App #3"
       assert :ok = Server.update_service_txt(server, id, [{"version", "3"}, "ready"])
@@ -412,7 +412,7 @@ defmodule Zeroconf.Avahi.ServerTest do
                          name: "My App #4",
                          txt: [{"version", "3"}, "ready"],
                          subtypes: ["_admin"]
-                       }}}
+                       }, 2}}
 
       assert :ok = Server.cancel(server, id)
       assert {:error, :not_found} = Server.cancel(server, id)
@@ -590,7 +590,7 @@ defmodule Zeroconf.Avahi.ServerTest do
       )
 
       assert_receive {:avahi_event, ^id,
-                      {:service_renamed, %{name: "My App #2", txt: [{"version", "1"}, "tls"]}}}
+                      {:service_renamed, %{name: "My App #2", txt: [{"version", "1"}, "tls"]}, 0}}
 
       assert :ok = Server.cancel(server, id)
       :ok = Server.stop(server)
