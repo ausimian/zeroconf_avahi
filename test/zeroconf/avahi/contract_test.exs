@@ -56,7 +56,11 @@ defmodule Zeroconf.Avahi.ContractTest do
 
       elapsed = System.monotonic_time(:millisecond) - t0
       assert elapsed >= 45
-      assert Enum.any?(FakeDBus.trace(ctx.bus), &match?({:cancel_call, _}, &1))
+
+      Helpers.wait_until(fn ->
+        Enum.any?(FakeDBus.trace(ctx.bus), &match?({:cancel_call, _}, &1))
+      end)
+
       Helpers.assert_clean_state(FakeFixture, ctx)
     end
 
@@ -156,6 +160,99 @@ defmodule Zeroconf.Avahi.ContractTest do
       refute_receive {^ref, _}, 50
       assert Process.alive?(avahi_server)
       assert Process.alive?(ctx.zc)
+      Helpers.assert_clean_state(FakeFixture, ctx)
+    end
+
+    test "service resolve and stall scripts isolate by interface_index and domain" do
+      {:ok, ctx} = FakeFixture.start_server([])
+      on_exit(fn -> FakeFixture.stop_server(ctx) end)
+
+      inst_if2 = %Instance{name: "Dup", type: "_http._tcp", domain: "local", interface_index: 2}
+      inst_if5 = %Instance{name: "Dup", type: "_http._tcp", domain: "local", interface_index: 5}
+
+      inst_corp = %Instance{
+        name: "Dup",
+        type: "_http._tcp",
+        domain: "corp.local",
+        interface_index: 2
+      }
+
+      :ok =
+        FakeFixture.script_resolve_service(
+          ctx,
+          inst_if2,
+          {:ok, %{host: "if2.local", port: 8002, txt: [], interface_index: 2}}
+        )
+
+      # Different interface and different domain must not steal interface 2's script.
+      assert {:error, %Error{reason: :timeout}} =
+               Zeroconf.resolve_service(ctx.zc, inst_if5, timeout: 40)
+
+      assert {:error, %Error{reason: :timeout}} =
+               Zeroconf.resolve_service(ctx.zc, inst_corp, timeout: 40)
+
+      assert {:ok, %Zeroconf.Service{host: "if2.local", port: 8002, interface_index: 2}} =
+               Zeroconf.resolve_service(ctx.zc, inst_if2, timeout: 500)
+
+      # Stalled service script for local must not be consumed by corp.local.
+      :ok = FakeFixture.script_stalled_resolve_service(ctx, inst_if2, self())
+
+      assert {:error, %Error{reason: :timeout}} =
+               Zeroconf.resolve_service(ctx.zc, inst_corp, timeout: 40)
+
+      refute_receive {:stalled_lookup, _}, 30
+
+      task = Task.async(fn -> Zeroconf.resolve_service(ctx.zc, inst_if2, timeout: 2_000) end)
+      assert_receive {:stalled_lookup, stall_token}, 1_000
+
+      :ok =
+        FakeFixture.release_stalled_lookup(
+          ctx,
+          stall_token,
+          {:ok, %{host: "stalled.local", port: 8080, txt: [], interface_index: 2}}
+        )
+
+      assert {:ok, %Zeroconf.Service{host: "stalled.local"}} = Task.await(task, 2_000)
+      Helpers.assert_clean_state(FakeFixture, ctx)
+    end
+
+    test "host and raw record scripts stay isolated and single-family resolve_host retires unused family" do
+      {:ok, ctx} = FakeFixture.start_server([])
+      on_exit(fn -> FakeFixture.stop_server(ctx) end)
+
+      v4 = {192, 0, 2, 40}
+      v6 = {0xFD00, 0, 0, 0, 0, 0, 0, 40}
+
+      # (a) query_record(:a) must not consume a script_resolve_host script.
+      :ok = FakeFixture.script_resolve_host(ctx, "web.local", [{:address_added, v4, 2}])
+
+      assert [] =
+               ctx.zc
+               |> Zeroconf.query_record("web.local", :a, timeout: 40)
+               |> Enum.to_list()
+
+      assert [^v4] =
+               ctx.zc
+               |> Zeroconf.resolve_host("web.local", family: :inet, timeout: 200)
+               |> Enum.take(1)
+
+      # (b) IPv6-only resolve_host must retire the unused IPv4 portion of a mixed A+AAAA script.
+      :ok =
+        FakeFixture.script_resolve_host(ctx, "web.local", [
+          {:address_added, v4, 2},
+          {:address_added, v6, 2}
+        ])
+
+      assert [^v6] =
+               ctx.zc
+               |> Zeroconf.resolve_host("web.local", family: :inet6, timeout: 200)
+               |> Enum.take(1)
+
+      assert [] =
+               ctx.zc
+               |> Zeroconf.resolve_host("web.local", family: :inet, timeout: 50)
+               |> Enum.to_list()
+
       Helpers.assert_clean_state(FakeFixture, ctx)
     end
   end
