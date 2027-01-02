@@ -48,10 +48,11 @@ defmodule Zeroconf.Avahi.Server do
           | :host_name_resolver
           | :service_resolver
 
-  @type waiter :: GenServer.from() | {:async, pid(), handle_id()} | nil
+  @type waiter :: GenServer.from() | {:async, pid(), term()} | nil
 
   @type handle_entry :: %{
           id: handle_id(),
+          token: term() | nil,
           kind: handle_kind(),
           path: String.t(),
           interface: String.t(),
@@ -63,8 +64,10 @@ defmodule Zeroconf.Avahi.Server do
         }
 
   @type pending_call_entry :: %{
-          id: handle_id(),
-          call_ref: DBus.call_ref(),
+          id: term(),
+          call_ref: DBus.call_ref() | nil,
+          worker_pid: pid() | nil,
+          worker_mon: reference() | nil,
           waiter: waiter(),
           timer_ref: reference() | nil
         }
@@ -80,9 +83,11 @@ defmodule Zeroconf.Avahi.Server do
           handles: %{optional(handle_id()) => handle_entry()},
           by_match_ref: %{optional(DBus.match_ref()) => handle_id()},
           by_path: %{optional(String.t()) => handle_id()},
+          by_token: %{optional(term()) => handle_id()},
           handle_order: [handle_id()],
-          pending_calls: %{optional(handle_id()) => pending_call_entry()},
-          pending_call_order: [handle_id()],
+          pending_calls: %{optional(term()) => pending_call_entry()},
+          pending_call_order: [term()],
+          sync_call_monitors: %{optional(reference()) => term()},
           server_state_match: DBus.match_ref() | nil,
           name_owner_match: DBus.match_ref() | nil,
           service_resolver_match: DBus.match_ref() | nil
@@ -99,9 +104,11 @@ defmodule Zeroconf.Avahi.Server do
     handles: %{},
     by_match_ref: %{},
     by_path: %{},
+    by_token: %{},
     handle_order: [],
     pending_calls: %{},
     pending_call_order: [],
+    sync_call_monitors: %{},
     server_state_match: nil,
     name_owner_match: nil,
     service_resolver_match: nil
@@ -266,56 +273,52 @@ defmodule Zeroconf.Avahi.Server do
     GenServer.call(server, {:resolve_address, params}, timeout)
   end
 
-  @doc "Starts a non-blocking service registration and delivers `{:avahi_pending_reply, token, result}` to sink."
+  @doc "Enqueues a non-blocking service registration for `token` and delivers `{:avahi_pending_reply, token, result}` to sink."
   @spec start_register_service(
           GenServer.server(),
+          term(),
           EntryGroup.service_spec(),
-          keyword(),
-          timeout()
-        ) :: {:ok, handle_id()} | {:error, term()}
-  def start_register_service(server, spec, opts \\ [], call_timeout \\ @default_call_timeout)
+          keyword()
+        ) :: :ok
+  def start_register_service(server, token, spec, opts \\ [])
       when is_map(spec) and is_list(opts) do
-    GenServer.call(server, {:start_register, {:service, spec}, opts}, call_timeout)
+    GenServer.cast(server, {:start_register, token, {:service, spec}, opts, self()})
   end
 
-  @doc "Starts a non-blocking host alias registration and delivers `{:avahi_pending_reply, token, result}` to sink."
+  @doc "Enqueues a non-blocking host alias registration for `token` and delivers `{:avahi_pending_reply, token, result}` to sink."
   @spec start_register_alias(
           GenServer.server(),
+          term(),
           EntryGroup.alias_spec(),
-          keyword(),
-          timeout()
-        ) :: {:ok, handle_id()} | {:error, term()}
-  def start_register_alias(server, spec, opts \\ [], call_timeout \\ @default_call_timeout)
+          keyword()
+        ) :: :ok
+  def start_register_alias(server, token, spec, opts \\ [])
       when is_map(spec) and is_list(opts) do
-    GenServer.call(server, {:start_register, {:alias, spec}, opts}, call_timeout)
+    GenServer.cast(server, {:start_register, token, {:alias, spec}, opts, self()})
   end
 
-  @doc "Starts a non-blocking raw record registration and delivers `{:avahi_pending_reply, token, result}` to sink."
+  @doc "Enqueues a non-blocking raw record registration for `token` and delivers `{:avahi_pending_reply, token, result}` to sink."
   @spec start_register_record(
           GenServer.server(),
+          term(),
           EntryGroup.record_spec(),
-          keyword(),
-          timeout()
-        ) :: {:ok, handle_id()} | {:error, term()}
-  def start_register_record(server, spec, opts \\ [], call_timeout \\ @default_call_timeout)
+          keyword()
+        ) :: :ok
+  def start_register_record(server, token, spec, opts \\ [])
       when is_map(spec) and is_list(opts) do
-    GenServer.call(server, {:start_register, {:record, spec}, opts}, call_timeout)
+    GenServer.cast(server, {:start_register, token, {:record, spec}, opts, self()})
   end
 
-  @doc "Starts a non-blocking `ServiceResolver` and delivers `{:avahi_pending_reply, token, result}` to sink."
-  @spec start_resolve_service_meta(GenServer.server(), map(), timeout()) ::
-          {:ok, handle_id()} | {:error, term()}
-  def start_resolve_service_meta(server, params, call_timeout \\ @default_call_timeout)
-      when is_map(params) do
-    GenServer.call(server, {:start_resolve_service_meta, params}, call_timeout)
+  @doc "Enqueues a non-blocking `ServiceResolver` for `token` and delivers `{:avahi_pending_reply, token, result}` to sink."
+  @spec start_resolve_service_meta(GenServer.server(), term(), map()) :: :ok
+  def start_resolve_service_meta(server, token, params) when is_map(params) do
+    GenServer.cast(server, {:start_resolve_service_meta, token, params, self()})
   end
 
-  @doc "Starts a non-blocking `Server2.ResolveAddress` lookup and delivers `{:avahi_pending_reply, token, result}` to sink."
-  @spec start_resolve_address(GenServer.server(), map(), timeout()) ::
-          {:ok, handle_id()} | {:error, term()}
-  def start_resolve_address(server, params, call_timeout \\ @default_call_timeout)
-      when is_map(params) do
-    GenServer.call(server, {:start_resolve_address, params}, call_timeout)
+  @doc "Enqueues a non-blocking `Server2.ResolveAddress` lookup for `token` and delivers `{:avahi_pending_reply, token, result}` to sink."
+  @spec start_resolve_address(GenServer.server(), term(), map()) :: :ok
+  def start_resolve_address(server, token, params) when is_map(params) do
+    GenServer.cast(server, {:start_resolve_address, token, params, self()})
   end
 
   @doc """
@@ -324,9 +327,15 @@ defmodule Zeroconf.Avahi.Server do
 
   Idempotent: unknown or already-completed tokens return `:ok`.
   """
-  @spec cancel_pending(GenServer.server(), handle_id(), timeout()) :: :ok
+  @spec cancel_pending(GenServer.server(), term(), timeout()) :: :ok
   def cancel_pending(server, token, call_timeout \\ @default_call_timeout) do
     GenServer.call(server, {:cancel_pending, token}, call_timeout)
+  end
+
+  @doc "Asynchronously cancels an in-flight request identified by `token` without blocking the caller."
+  @spec cancel_pending_async(GenServer.server(), term()) :: :ok
+  def cancel_pending_async(server, token) do
+    GenServer.cast(server, {:cancel_pending, token})
   end
 
   @doc """
@@ -338,6 +347,12 @@ defmodule Zeroconf.Avahi.Server do
   @spec cancel(GenServer.server(), handle_id(), timeout()) :: :ok | {:error, :not_found}
   def cancel(server, handle_id, call_timeout \\ @default_call_timeout) do
     GenServer.call(server, {:cancel, handle_id}, call_timeout)
+  end
+
+  @doc "Asynchronously cancels an active handle without blocking the caller."
+  @spec cancel_async(GenServer.server(), handle_id()) :: :ok
+  def cancel_async(server, handle_id) do
+    GenServer.cast(server, {:cancel, handle_id})
   end
 
   # ---------------------------------------------------------------------------
@@ -459,12 +474,7 @@ defmodule Zeroconf.Avahi.Server do
   end
 
   def handle_call({:register, registration, opts}, {caller_pid, _tag} = from, state) do
-    handle_register(state, registration, opts, from, caller_pid, false)
-  end
-
-  def handle_call({:start_register, registration, opts}, {caller_pid, _tag}, state) do
-    waiter = {:async, effective_sink(state, caller_pid)}
-    handle_register(state, registration, opts, waiter, caller_pid, true)
+    handle_register(state, registration, opts, from, caller_pid, nil)
   end
 
   def handle_call({:update_service_txt, handle_id, txt}, _from, state) do
@@ -556,25 +566,71 @@ defmodule Zeroconf.Avahi.Server do
   end
 
   def handle_call({:resolve_service_meta, params}, from, state) do
-    handle_resolve_service_meta(state, params, from, false)
-  end
-
-  def handle_call({:start_resolve_service_meta, params}, {caller_pid, _tag}, state) do
-    waiter = {:async, effective_sink(state, caller_pid)}
-    handle_resolve_service_meta(state, params, waiter, true)
+    handle_resolve_service_meta(state, params, from, nil)
   end
 
   def handle_call({:resolve_address, params}, from, state) do
-    handle_resolve_address(state, params, from, false)
-  end
-
-  def handle_call({:start_resolve_address, params}, {caller_pid, _tag}, state) do
-    waiter = {:async, effective_sink(state, caller_pid)}
-    handle_resolve_address(state, params, waiter, true)
+    call_key = {:sync_call, state.next_id}
+    handle_resolve_address(%{state | next_id: state.next_id + 1}, params, from, call_key)
   end
 
   def handle_call(request, _from, state) do
     {:reply, {:error, {:invalid_request, request}}, state}
+  end
+
+  @impl GenServer
+  def handle_cast({:cancel, handle_id}, state) do
+    case Map.fetch(state.handles, handle_id) do
+      :error -> {:noreply, state}
+      {:ok, entry} -> {:noreply, cancel_handle_entry(state, entry, true)}
+    end
+  end
+
+  def handle_cast({:cancel_pending, token}, state) do
+    {:noreply, do_cancel_pending(state, token)}
+  end
+
+  def handle_cast(
+        {:start_register, token, _registration, _opts, caller_pid},
+        %__MODULE__{connected?: false} = state
+      ) do
+    reply_waiter({:async, effective_sink(state, caller_pid), token}, {:error, :disconnected})
+    {:noreply, state}
+  end
+
+  def handle_cast(
+        {:start_resolve_service_meta, token, _params, caller_pid},
+        %__MODULE__{connected?: false} = state
+      ) do
+    reply_waiter({:async, effective_sink(state, caller_pid), token}, {:error, :disconnected})
+    {:noreply, state}
+  end
+
+  def handle_cast(
+        {:start_resolve_address, token, _params, caller_pid},
+        %__MODULE__{connected?: false} = state
+      ) do
+    reply_waiter({:async, effective_sink(state, caller_pid), token}, {:error, :disconnected})
+    {:noreply, state}
+  end
+
+  def handle_cast({:start_register, token, registration, opts, caller_pid}, state) do
+    waiter = {:async, effective_sink(state, caller_pid), token}
+    handle_register(state, registration, opts, waiter, caller_pid, token)
+  end
+
+  def handle_cast({:start_resolve_service_meta, token, params, caller_pid}, state) do
+    waiter = {:async, effective_sink(state, caller_pid), token}
+    handle_resolve_service_meta(state, params, waiter, token)
+  end
+
+  def handle_cast({:start_resolve_address, token, params, caller_pid}, state) do
+    waiter = {:async, effective_sink(state, caller_pid), token}
+    handle_resolve_address(state, params, waiter, token)
+  end
+
+  def handle_cast(_msg, state) do
+    {:noreply, state}
   end
 
   @impl GenServer
@@ -596,9 +652,31 @@ defmodule Zeroconf.Avahi.Server do
 
       {entry, next_calls} ->
         next_order = remove_id(state.pending_call_order, token)
-        cancel_call_safe(state, entry.call_ref)
+        next_mons = stop_pending_call_transport(state, entry)
         reply_waiter(entry.waiter, {:error, :timeout})
-        {:noreply, %{state | pending_calls: next_calls, pending_call_order: next_order}}
+
+        {:noreply,
+         %{
+           state
+           | pending_calls: next_calls,
+             pending_call_order: next_order,
+             sync_call_monitors: next_mons
+         }}
+    end
+  end
+
+  def handle_info({:avahi_sync_call_reply, token, raw_reply}, state) do
+    {:noreply, handle_call_reply(state, token, raw_reply)}
+  end
+
+  def handle_info({:DOWN, mon_ref, :process, _pid, reason}, state) do
+    case :maps.take(mon_ref, state.sync_call_monitors) do
+      :error ->
+        {:noreply, state}
+
+      {token, next_mons} ->
+        next_state = %{state | sync_call_monitors: next_mons}
+        {:noreply, handle_sync_worker_down(next_state, token, reason)}
     end
   end
 
@@ -640,7 +718,7 @@ defmodule Zeroconf.Avahi.Server do
   # ---------------------------------------------------------------------------
 
   defp reply_prepared(state, kind, prepare_call, interface, sink) do
-    entry_opts = %{sink: sink, waiter: nil, timeout: :infinity, machine: nil}
+    entry_opts = %{sink: sink, waiter: nil, timeout: :infinity, machine: nil, token: nil}
 
     case start_prepared_handle(state, kind, prepare_call, interface, entry_opts) do
       {:ok, handle_id, next_state} ->
@@ -651,28 +729,30 @@ defmodule Zeroconf.Avahi.Server do
     end
   end
 
-  defp handle_resolve_service_meta(state, params, waiter, async?) do
+  defp handle_resolve_service_meta(state, params, waiter, token) do
     case build_resolve_service_meta_prepare(params, state.call_timeout) do
       {:ok, prepare, timeout} ->
-        start_service_resolver(state, prepare, timeout, waiter, async?)
+        start_service_resolver(state, prepare, timeout, waiter, token)
 
       {:error, reason} ->
-        {:reply, {:error, reason}, state}
+        reply_waiter(waiter, {:error, reason})
+        {:noreply, state}
     end
   end
 
-  defp start_service_resolver(state, prepare, timeout, waiter, async?) do
+  defp start_service_resolver(state, prepare, timeout, waiter, token) do
     case ensure_service_resolver_match(state) do
       {:ok, matched_state} ->
-        start_matched_service_resolver(matched_state, prepare, timeout, waiter, async?)
+        start_matched_service_resolver(matched_state, prepare, timeout, waiter, token)
 
       {:error, reason, next_state} ->
-        {:reply, {:error, reason}, next_state}
+        reply_waiter(waiter, {:error, reason})
+        {:noreply, next_state}
     end
   end
 
-  defp start_matched_service_resolver(matched_state, prepare, timeout, waiter, async?) do
-    entry_opts = %{sink: nil, waiter: waiter, timeout: timeout, machine: nil}
+  defp start_matched_service_resolver(matched_state, prepare, timeout, waiter, token) do
+    entry_opts = %{sink: nil, waiter: waiter, timeout: timeout, machine: nil, token: token}
 
     case start_prepared_handle(
            matched_state,
@@ -681,11 +761,12 @@ defmodule Zeroconf.Avahi.Server do
            Messages.service_resolver_interface(),
            entry_opts
          ) do
-      {:ok, handle_id, next_state} ->
-        reply_async_or_noreply(async?, handle_id, next_state)
+      {:ok, _handle_id, next_state} ->
+        {:noreply, next_state}
 
       {:error, reason, next_state} ->
-        {:reply, {:error, reason}, next_state}
+        reply_waiter(waiter, {:error, reason})
+        {:noreply, next_state}
     end
   end
 
@@ -718,28 +799,26 @@ defmodule Zeroconf.Avahi.Server do
     end
   end
 
-  defp handle_resolve_address(state, params, waiter, async?) do
+  defp handle_resolve_address(state, params, waiter, token) do
     case build_resolve_address_call(params, state.call_timeout) do
       {:ok, call, timeout} ->
-        execute_resolve_address(state, call, timeout, waiter, async?)
+        execute_resolve_address(state, token, call, timeout, waiter)
 
       {:error, reason} ->
-        {:reply, {:error, reason}, state}
+        reply_waiter(waiter, {:error, reason})
+        {:noreply, state}
     end
   end
 
-  defp execute_resolve_address(state, call, timeout, waiter, async?) do
+  defp execute_resolve_address(state, token, call, timeout, waiter) do
     if function_exported?(state.dbus, :start_call, 4) do
-      execute_async_resolve_address(state, call, timeout, waiter, async?)
+      execute_async_resolve_address(state, token, call, timeout, waiter)
     else
-      execute_sync_resolve_address(state, call, timeout, waiter, async?)
+      execute_sync_resolve_address(state, token, call, timeout, waiter)
     end
   end
 
-  defp execute_async_resolve_address(state, call, timeout, waiter, async?) do
-    token = state.next_id
-    resolved_waiter = bind_waiter_token(waiter, token)
-
+  defp execute_async_resolve_address(state, token, call, timeout, waiter) do
     case state.dbus.start_call(state.conn, call, timeout, token) do
       {:ok, call_ref} ->
         timer_ref = maybe_start_call_timer(token, timeout)
@@ -747,52 +826,60 @@ defmodule Zeroconf.Avahi.Server do
         entry = %{
           id: token,
           call_ref: call_ref,
-          waiter: resolved_waiter,
+          worker_pid: nil,
+          worker_mon: nil,
+          waiter: waiter,
           timer_ref: timer_ref
         }
 
         next_state = %{
           state
-          | next_id: token + 1,
-            pending_calls: Map.put(state.pending_calls, token, entry),
+          | pending_calls: Map.put(state.pending_calls, token, entry),
             pending_call_order: [token | state.pending_call_order]
         }
 
-        reply_async_or_noreply(async?, token, next_state)
+        {:noreply, next_state}
 
       {:error, :disconnected} ->
-        {:reply, {:error, :disconnected}, disconnect_state(state, :disconnected, false)}
+        reply_waiter(waiter, {:error, :disconnected})
+        {:noreply, disconnect_state(state, :disconnected, false)}
 
       {:error, reason} ->
-        {:reply, {:error, reason}, state}
+        reply_waiter(waiter, {:error, reason})
+        {:noreply, state}
     end
   end
 
-  defp reply_async_or_noreply(true, token, next_state), do: {:reply, {:ok, token}, next_state}
-  defp reply_async_or_noreply(false, _token, next_state), do: {:noreply, next_state}
+  defp execute_sync_resolve_address(state, token, call, timeout, waiter) do
+    server_pid = self()
+    dbus = state.dbus
+    conn = state.conn
 
-  defp execute_sync_resolve_address(state, call, timeout, waiter, async?) do
-    case state.dbus.call(state.conn, call, timeout) do
-      {:ok, body} ->
-        result = Messages.decode_resolve_address_reply(body)
-        finish_sync_resolve_address(state, waiter, async?, result)
+    {worker_pid, worker_mon} =
+      :erlang.spawn_monitor(fn ->
+        result = dbus.call(conn, call, timeout)
+        Kernel.send(server_pid, {:avahi_sync_call_reply, token, result})
+      end)
 
-      {:error, :disconnected} ->
-        {:reply, {:error, :disconnected}, disconnect_state(state, :disconnected, false)}
+    timer_ref = maybe_start_call_timer(token, timeout)
 
-      {:error, reason} ->
-        finish_sync_resolve_address(state, waiter, async?, {:error, reason})
-    end
-  end
+    entry = %{
+      id: token,
+      call_ref: nil,
+      worker_pid: worker_pid,
+      worker_mon: worker_mon,
+      waiter: waiter,
+      timer_ref: timer_ref
+    }
 
-  defp finish_sync_resolve_address(state, waiter, true, result) do
-    token = state.next_id
-    reply_waiter(bind_waiter_token(waiter, token), result)
-    {:reply, {:ok, token}, %{state | next_id: token + 1}}
-  end
+    next_state = %{
+      state
+      | pending_calls: Map.put(state.pending_calls, token, entry),
+        pending_call_order: [token | state.pending_call_order],
+        sync_call_monitors: Map.put(state.sync_call_monitors, worker_mon, token)
+    }
 
-  defp finish_sync_resolve_address(state, _waiter, false, result) do
-    {:reply, result, state}
+    {:noreply, next_state}
   end
 
   defp handle_call_reply(state, token, raw_reply) do
@@ -802,8 +889,15 @@ defmodule Zeroconf.Avahi.Server do
 
       {entry, next_calls} ->
         cancel_timer_safe(entry.timer_ref)
+        next_mons = demonitor_sync_worker(state.sync_call_monitors, entry.worker_mon)
         next_order = remove_id(state.pending_call_order, token)
-        cleaned = %{state | pending_calls: next_calls, pending_call_order: next_order}
+
+        cleaned = %{
+          state
+          | pending_calls: next_calls,
+            pending_call_order: next_order,
+            sync_call_monitors: next_mons
+        }
 
         case raw_reply do
           {:ok, body} ->
@@ -818,6 +912,19 @@ defmodule Zeroconf.Avahi.Server do
             reply_waiter(entry.waiter, {:error, reason})
             cleaned
         end
+    end
+  end
+
+  defp handle_sync_worker_down(state, token, reason) do
+    case :maps.take(token, state.pending_calls) do
+      :error ->
+        state
+
+      {entry, next_calls} ->
+        cancel_timer_safe(entry.timer_ref)
+        next_order = remove_id(state.pending_call_order, token)
+        reply_waiter(entry.waiter, {:error, {:dbus_error, reason}})
+        %{state | pending_calls: next_calls, pending_call_order: next_order}
     end
   end
 
@@ -878,17 +985,18 @@ defmodule Zeroconf.Avahi.Server do
   # EntryGroup registration & updates
   # ---------------------------------------------------------------------------
 
-  defp handle_register(state, registration, opts, waiter, caller_pid, async?) do
-    case parse_register_opts(state, registration, opts, waiter, caller_pid, async?) do
+  defp handle_register(state, registration, opts, waiter, caller_pid, token) do
+    case parse_register_opts(state, registration, opts, waiter, caller_pid, token) do
       {:ok, reg_ctx} ->
         create_entry_group(state, reg_ctx)
 
       {:error, reason} ->
-        {:reply, {:error, reason}, state}
+        reply_waiter(waiter, {:error, reason})
+        {:noreply, state}
     end
   end
 
-  defp parse_register_opts(state, registration, opts, waiter, caller_pid, async?) do
+  defp parse_register_opts(state, registration, opts, waiter, caller_pid, token) do
     with :ok <- validate_keyword_list(opts, :opts),
          auto_rename = get_opt(opts, :auto_rename, false),
          max_retries = get_opt(opts, :max_retries, state.max_retries),
@@ -903,7 +1011,7 @@ defmodule Zeroconf.Avahi.Server do
          max_retries: max_retries,
          timeout: timeout,
          waiter: waiter,
-         async?: async?,
+         token: token,
          sink: effective_sink(state, caller_pid)
        }}
     end
@@ -917,14 +1025,17 @@ defmodule Zeroconf.Avahi.Server do
             attach_and_commit_entry_group(state, path, reg_ctx)
 
           {:error, reason} ->
-            {:reply, {:error, reason}, state}
+            reply_waiter(reg_ctx.waiter, {:error, reason})
+            {:noreply, state}
         end
 
       {:error, :disconnected} ->
-        {:reply, {:error, :disconnected}, disconnect_state(state, :disconnected, false)}
+        reply_waiter(reg_ctx.waiter, {:error, :disconnected})
+        {:noreply, disconnect_state(state, :disconnected, false)}
 
       {:error, reason} ->
-        {:reply, {:error, reason}, state}
+        reply_waiter(reg_ctx.waiter, {:error, reason})
+        {:noreply, state}
     end
   end
 
@@ -944,11 +1055,13 @@ defmodule Zeroconf.Avahi.Server do
         commit_entry_group_step(state, path, interface, match_ref, eg1, actions, reg_ctx)
 
       {:error, :disconnected} ->
-        {:reply, {:error, :disconnected}, disconnect_state(state, :disconnected, false)}
+        reply_waiter(reg_ctx.waiter, {:error, :disconnected})
+        {:noreply, disconnect_state(state, :disconnected, false)}
 
       {:error, reason} ->
         next_state = best_effort_free(state, interface, path)
-        {:reply, {:error, reason}, next_state}
+        reply_waiter(reg_ctx.waiter, {:error, reason})
+        {:noreply, next_state}
     end
   end
 
@@ -959,11 +1072,12 @@ defmodule Zeroconf.Avahi.Server do
          match_ref,
          _eg1,
          [{:reply, {:error, reason}}],
-         _reg_ctx
+         reg_ctx
        ) do
     _ = state.dbus.remove_match(state.conn, match_ref)
     next_state = best_effort_free(state, interface, path)
-    {:reply, {:error, reason}, next_state}
+    reply_waiter(reg_ctx.waiter, {:error, reason})
+    {:noreply, next_state}
   end
 
   defp commit_entry_group_step(state, path, interface, match_ref, eg1, actions, reg_ctx) do
@@ -971,19 +1085,15 @@ defmodule Zeroconf.Avahi.Server do
       sink: reg_ctx.sink,
       waiter: reg_ctx.waiter,
       timeout: reg_ctx.timeout,
-      machine: eg1
+      machine: eg1,
+      token: reg_ctx.token
     }
 
     {handle_id, inserted_state} =
       insert_handle(state, :entry_group, path, interface, match_ref, entry_opts)
 
     next_state = run_entry_group_actions(inserted_state, handle_id, actions)
-
-    if reg_ctx.async? do
-      {:reply, {:ok, handle_id}, next_state}
-    else
-      {:noreply, next_state}
-    end
+    {:noreply, next_state}
   end
 
   defp handle_entry_group_update(state, handle_id, event) do
@@ -1149,7 +1259,8 @@ defmodule Zeroconf.Avahi.Server do
       {:ok, entry} ->
         cancel_timer_safe(entry.timer_ref)
         reply_waiter(entry.waiter, {:ok, handle_id, registration})
-        put_entry(state, %{entry | waiter: nil, timer_ref: nil})
+        cleared = clear_entry_token(state, entry)
+        put_entry(cleared, %{entry | waiter: nil, timer_ref: nil, token: nil})
 
       :error ->
         state
@@ -1172,7 +1283,8 @@ defmodule Zeroconf.Avahi.Server do
             :ok
         end
 
-        put_entry(state, %{entry | waiter: nil, timer_ref: nil})
+        cleared = clear_entry_token(state, entry)
+        put_entry(cleared, %{entry | waiter: nil, timer_ref: nil, token: nil})
 
       :error ->
         state
@@ -1355,9 +1467,30 @@ defmodule Zeroconf.Avahi.Server do
     case :maps.take(token, state.pending_calls) do
       {entry, next_calls} ->
         cancel_timer_safe(entry.timer_ref)
-        cancel_call_safe(state, entry.call_ref)
+        next_mons = stop_pending_call_transport(state, entry)
         next_order = remove_id(state.pending_call_order, token)
-        %{state | pending_calls: next_calls, pending_call_order: next_order}
+
+        %{
+          state
+          | pending_calls: next_calls,
+            pending_call_order: next_order,
+            sync_call_monitors: next_mons
+        }
+
+      :error ->
+        cancel_pending_handle_by_token(state, token)
+    end
+  end
+
+  defp cancel_pending_handle_by_token(state, token) do
+    case :maps.take(token, state.by_token) do
+      {handle_id, next_by_token} ->
+        state_no_tok = %{state | by_token: next_by_token}
+
+        case Map.fetch(state_no_tok.handles, handle_id) do
+          {:ok, entry} -> cancel_handle_entry(state_no_tok, %{entry | token: nil}, false)
+          :error -> state_no_tok
+        end
 
       :error ->
         case Map.fetch(state.handles, token) do
@@ -1454,9 +1587,11 @@ defmodule Zeroconf.Avahi.Server do
         handles: %{},
         by_match_ref: %{},
         by_path: %{},
+        by_token: %{},
         handle_order: [],
         pending_calls: %{},
         pending_call_order: [],
+        sync_call_monitors: %{},
         server_state_match: nil,
         name_owner_match: nil,
         service_resolver_match: nil
@@ -1469,7 +1604,7 @@ defmodule Zeroconf.Avahi.Server do
     case Map.fetch(state.pending_calls, token) do
       {:ok, entry} ->
         cancel_timer_safe(entry.timer_ref)
-        cancel_call_safe(state, entry.call_ref)
+        _ = stop_pending_call_transport(state, entry)
 
         if notify? do
           reply_waiter(entry.waiter, {:error, :disconnected})
@@ -1480,6 +1615,27 @@ defmodule Zeroconf.Avahi.Server do
     end
 
     cancel_all_pending_calls(state, rest, notify?)
+  end
+
+  defp stop_pending_call_transport(state, %{call_ref: call_ref}) when call_ref != nil do
+    cancel_call_safe(state, call_ref)
+    state.sync_call_monitors
+  end
+
+  defp stop_pending_call_transport(state, %{worker_pid: worker_pid, worker_mon: worker_mon})
+       when is_pid(worker_pid) do
+    next_mons = demonitor_sync_worker(state.sync_call_monitors, worker_mon)
+    Process.exit(worker_pid, :kill)
+    next_mons
+  end
+
+  defp stop_pending_call_transport(state, _entry), do: state.sync_call_monitors
+
+  defp demonitor_sync_worker(sync_call_monitors, nil), do: sync_call_monitors
+
+  defp demonitor_sync_worker(sync_call_monitors, mon_ref) do
+    Process.demonitor(mon_ref, [:flush])
+    Map.delete(sync_call_monitors, mon_ref)
   end
 
   defp cancel_call_safe(state, call_ref) do
@@ -1776,18 +1932,27 @@ defmodule Zeroconf.Avahi.Server do
   defp insert_handle(state, kind, path, interface, match_ref, entry_opts) do
     handle_id = state.next_id
     timer_ref = maybe_start_timer(handle_id, entry_opts.timeout)
+    token = entry_opts.token
 
     entry = %{
       id: handle_id,
+      token: token,
       kind: kind,
       path: path,
       interface: interface,
       match_ref: match_ref,
       sink: entry_opts.sink,
-      waiter: bind_waiter_token(entry_opts.waiter, handle_id),
+      waiter: entry_opts.waiter,
       timer_ref: timer_ref,
       machine: entry_opts.machine
     }
+
+    next_by_token =
+      if token == nil do
+        state.by_token
+      else
+        Map.put(state.by_token, token, handle_id)
+      end
 
     next_state = %{
       state
@@ -1795,10 +1960,17 @@ defmodule Zeroconf.Avahi.Server do
         handles: Map.put(state.handles, handle_id, entry),
         by_match_ref: Map.put(state.by_match_ref, match_ref, handle_id),
         by_path: Map.put(state.by_path, path, handle_id),
+        by_token: next_by_token,
         handle_order: [handle_id | state.handle_order]
     }
 
     {handle_id, next_state}
+  end
+
+  defp clear_entry_token(state, %{token: nil}), do: state
+
+  defp clear_entry_token(state, %{token: token}) do
+    %{state | by_token: Map.delete(state.by_token, token)}
   end
 
   defp put_entry(state, %{id: id} = entry) do
@@ -1821,7 +1993,7 @@ defmodule Zeroconf.Avahi.Server do
     }
   end
 
-  defp delete_handle(state, %{id: id, path: path, match_ref: match_ref}) do
+  defp delete_handle(state, %{id: id, path: path, match_ref: match_ref, token: token}) do
     next_by_match =
       if match_ref == nil do
         state.by_match_ref
@@ -1829,11 +2001,19 @@ defmodule Zeroconf.Avahi.Server do
         Map.delete(state.by_match_ref, match_ref)
       end
 
+    next_by_token =
+      if token == nil do
+        state.by_token
+      else
+        Map.delete(state.by_token, token)
+      end
+
     %{
       state
       | handles: Map.delete(state.handles, id),
         by_match_ref: next_by_match,
         by_path: Map.delete(state.by_path, path),
+        by_token: next_by_token,
         handle_order: remove_id(state.handle_order, id)
     }
   end
@@ -1868,9 +2048,6 @@ defmodule Zeroconf.Avahi.Server do
   end
 
   defp maybe_start_call_timer(_token, _other), do: nil
-
-  defp bind_waiter_token({:async, pid}, token), do: {:async, pid, token}
-  defp bind_waiter_token(other, _token), do: other
 
   defp reply_waiter(nil, _reply), do: :ok
 

@@ -80,6 +80,8 @@ defmodule Zeroconf.Avahi do
           | :record_browser
           | :host_name_resolver
 
+  @type pending_token :: reference()
+
   @type pending_kind ::
           {:register_service, String.t()}
           | :register_alias
@@ -91,7 +93,7 @@ defmodule Zeroconf.Avahi do
           server: pid(),
           call_timeout: timeout(),
           active_handles: %{optional(Server.handle_id()) => handle_kind()},
-          pending: %{optional(Server.handle_id()) => pending_kind()}
+          pending: %{optional(pending_token()) => pending_kind()}
         }
 
   defstruct [
@@ -168,20 +170,9 @@ defmodule Zeroconf.Avahi do
     }
 
     reg_opts = [auto_rename: auto_rename, timeout: state.call_timeout]
-    gen_timeout = call_timeout_with_grace(state.call_timeout)
-
-    case safe_call(fn ->
-           Server.start_register_service(state.server, spec, reg_opts, gen_timeout)
-         end) do
-      {:ok, token} ->
-        {:pending, token, put_pending(state, token, {:register_service, domain})}
-
-      {:error, :collision} ->
-        {:error, :collision, state}
-
-      {:error, reason} ->
-        {:error, to_error(reason), state}
-    end
+    token = make_ref()
+    :ok = Server.start_register_service(state.server, token, spec, reg_opts)
+    {:pending, token, put_pending(state, token, {:register_service, domain})}
   end
 
   @impl Zeroconf.Backend
@@ -207,20 +198,9 @@ defmodule Zeroconf.Avahi do
     }
 
     reg_opts = [timeout: state.call_timeout]
-    gen_timeout = call_timeout_with_grace(state.call_timeout)
-
-    case safe_call(fn ->
-           Server.start_register_alias(state.server, spec, reg_opts, gen_timeout)
-         end) do
-      {:ok, token} ->
-        {:pending, token, put_pending(state, token, :register_alias)}
-
-      {:error, :collision} ->
-        {:error, :collision, state}
-
-      {:error, reason} ->
-        {:error, to_error(reason), state}
-    end
+    token = make_ref()
+    :ok = Server.start_register_alias(state.server, token, spec, reg_opts)
+    {:pending, token, put_pending(state, token, :register_alias)}
   end
 
   @impl Zeroconf.Backend
@@ -250,20 +230,9 @@ defmodule Zeroconf.Avahi do
 
   defp do_register_record(state, spec) do
     reg_opts = [timeout: state.call_timeout]
-    gen_timeout = call_timeout_with_grace(state.call_timeout)
-
-    case safe_call(fn ->
-           Server.start_register_record(state.server, spec, reg_opts, gen_timeout)
-         end) do
-      {:ok, token} ->
-        {:pending, token, put_pending(state, token, :register_record)}
-
-      {:error, :collision} ->
-        {:error, :collision, state}
-
-      {:error, reason} ->
-        {:error, to_error(reason), state}
-    end
+    token = make_ref()
+    :ok = Server.start_register_record(state.server, token, spec, reg_opts)
+    {:pending, token, put_pending(state, token, :register_record)}
   end
 
   @impl Zeroconf.Backend
@@ -391,15 +360,9 @@ defmodule Zeroconf.Avahi do
       timeout: timeout
     }
 
-    gen_timeout = call_timeout_with_grace(state.call_timeout)
-
-    case safe_call(fn -> Server.start_resolve_service_meta(state.server, params, gen_timeout) end) do
-      {:ok, token} ->
-        {:pending, token, put_pending(state, token, :resolve_service_meta)}
-
-      {:error, reason} ->
-        {:error, to_error(reason), state}
-    end
+    token = make_ref()
+    :ok = Server.start_resolve_service_meta(state.server, token, params)
+    {:pending, token, put_pending(state, token, :resolve_service_meta)}
   end
 
   @impl Zeroconf.Backend
@@ -415,15 +378,9 @@ defmodule Zeroconf.Avahi do
       timeout: timeout
     }
 
-    gen_timeout = call_timeout_with_grace(state.call_timeout)
-
-    case safe_call(fn -> Server.start_resolve_address(state.server, params, gen_timeout) end) do
-      {:ok, token} ->
-        {:pending, token, put_pending(state, token, :resolve_address)}
-
-      {:error, reason} ->
-        {:error, to_error(reason), state}
-    end
+    token = make_ref()
+    :ok = Server.start_resolve_address(state.server, token, params)
+    {:pending, token, put_pending(state, token, :resolve_address)}
   end
 
   @impl Zeroconf.Backend
@@ -440,8 +397,7 @@ defmodule Zeroconf.Avahi do
         {:retired, state}
 
       {_kind, next_pending} ->
-        gen_timeout = call_timeout_with_grace(state.call_timeout)
-        _ = safe_call(fn -> Server.cancel_pending(state.server, token, gen_timeout) end)
+        :ok = Server.cancel_pending_async(state.server, token)
         {:retired, %{state | pending: next_pending}}
     end
   end
@@ -561,8 +517,10 @@ defmodule Zeroconf.Avahi do
   end
 
   defp maybe_cancel_late_registration(state, {:ok, handle_id, _registration}) do
-    gen_timeout = call_timeout_with_grace(state.call_timeout)
-    _ = safe_call(fn -> Server.cancel(state.server, handle_id, gen_timeout) end)
+    if not Map.has_key?(state.active_handles, handle_id) do
+      :ok = Server.cancel_async(state.server, handle_id)
+    end
+
     :ok
   end
 
