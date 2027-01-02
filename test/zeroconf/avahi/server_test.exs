@@ -544,6 +544,43 @@ defmodule Zeroconf.Avahi.ServerTest do
       :ok = Server.stop(server)
     end
 
+    test "cancel_pending with a retired integer token does not cancel an unrelated active browser with the same handle_id" do
+      {bus, server} = start_server(sink: self())
+
+      # Complete an async ResolveAddress keyed by integer token 1.
+      :ok =
+        Server.start_resolve_address(server, 1, %{
+          interface: Flags.if_unspec(),
+          protocol: Flags.proto_inet(),
+          address: "192.168.1.50"
+        })
+
+      assert_receive {:avahi_pending_reply, 1, {:ok, %{name: "resolved.local"}}}
+
+      # Start an unrelated active browser that gets handle_id 1.
+      assert {:ok, 1} = Server.browse_services(server, %{type: "_http._tcp"})
+      assert map_size(FakeDBus.active_objects(bus)) == 1
+
+      # Cancelling retired token 1 MUST NOT cancel active browser handle_id 1.
+      assert :ok = Server.cancel_pending(server, 1)
+      assert map_size(FakeDBus.active_objects(bus)) == 1
+
+      [path] = Map.keys(FakeDBus.active_objects(bus))
+
+      FakeDBus.emit_signal(
+        bus,
+        path,
+        Messages.service_browser_interface(),
+        "ItemNew",
+        [2, 0, "StillAlive", "_http._tcp", "local", 4]
+      )
+
+      assert_receive {:avahi_event, 1, {:item_new, %{name: "StillAlive"}}}
+      assert :ok = Server.cancel(server, 1)
+      assert FakeDBus.active_objects(bus) == %{}
+      :ok = Server.stop(server)
+    end
+
     test "ignores malformed signals and frees browser on Failure signal" do
       {bus, server} = start_server()
       {:ok, id} = Server.browse_domains(server, %{browser_type: Flags.domain_browser_browse()})

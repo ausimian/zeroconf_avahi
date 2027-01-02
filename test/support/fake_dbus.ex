@@ -26,7 +26,17 @@ defmodule Zeroconf.Avahi.Test.FakeDBus do
   def trace(bus), do: GenServer.call(bus, :trace)
   def active_objects(bus), do: GenServer.call(bus, :active_objects)
   def active_matches(bus), do: GenServer.call(bus, :active_matches)
+  def active_calls(bus), do: GenServer.call(bus, :active_calls)
   def state(bus), do: GenServer.call(bus, :state)
+
+  def reply_call(bus, call_ref, reply) do
+    GenServer.call(bus, {:reply_call, call_ref, reply})
+  end
+
+  def send_late_call_reply(_bus, conn_id, owner_pid, token, reply) do
+    send(owner_pid, {:fake_dbus_call_reply, conn_id, token, reply})
+    :ok
+  end
 
   def set_script(bus, key, value) do
     GenServer.call(bus, {:set_script, key, value})
@@ -69,6 +79,20 @@ defmodule Zeroconf.Avahi.Test.FakeDBus do
   end
 
   @impl Zeroconf.Avahi.DBus
+  def start_call(%{bus: bus, conn_id: conn_id}, method_call, timeout, token) do
+    GenServer.call(bus, {:start_call, conn_id, self(), method_call, timeout, token})
+  catch
+    :exit, _reason -> {:error, :disconnected}
+  end
+
+  @impl Zeroconf.Avahi.DBus
+  def cancel_call(%{bus: bus, conn_id: conn_id}, call_ref) do
+    GenServer.call(bus, {:cancel_call, conn_id, call_ref})
+  catch
+    :exit, _reason -> :ok
+  end
+
+  @impl Zeroconf.Avahi.DBus
   def add_match(%{bus: bus, conn_id: conn_id}, rule) do
     GenServer.call(bus, {:add_match, conn_id, self(), rule})
   catch
@@ -85,6 +109,10 @@ defmodule Zeroconf.Avahi.Test.FakeDBus do
   @impl Zeroconf.Avahi.DBus
   def handle_msg(%{conn_id: conn_id}, {:fake_dbus_signal, conn_id, match_ref, signal}) do
     {:signal, match_ref, signal}
+  end
+
+  def handle_msg(%{conn_id: conn_id}, {:fake_dbus_call_reply, conn_id, token, reply}) do
+    {:call_reply, token, reply}
   end
 
   def handle_msg(%{conn_id: conn_id}, {:fake_dbus_disconnected, conn_id, reason}) do
@@ -106,6 +134,7 @@ defmodule Zeroconf.Avahi.Test.FakeDBus do
        connections: %{},
        objects: %{},
        matches: %{},
+       pending_calls: %{},
        trace: [],
        scripts: Keyword.get(opts, :scripts, %{}),
        auto_establish?: Keyword.get(opts, :auto_establish?, true),
@@ -124,6 +153,10 @@ defmodule Zeroconf.Avahi.Test.FakeDBus do
 
   def handle_call(:active_matches, _from, state) do
     {:reply, state.matches, state}
+  end
+
+  def handle_call(:active_calls, _from, state) do
+    {:reply, state.pending_calls, state}
   end
 
   def handle_call(:state, _from, state) do
@@ -164,11 +197,17 @@ defmodule Zeroconf.Avahi.Test.FakeDBus do
       |> Enum.reject(fn {_path, entry} -> entry.conn_id == conn_id end)
       |> Map.new()
 
+    next_calls =
+      state.pending_calls
+      |> Enum.reject(fn {_ref, entry} -> entry.conn_id == conn_id end)
+      |> Map.new()
+
     updated = %{
       state
       | connections: Map.delete(state.connections, conn_id),
         matches: next_matches,
         objects: next_objects,
+        pending_calls: next_calls,
         trace: [{:close, conn_id} | state.trace]
     }
 
@@ -221,6 +260,39 @@ defmodule Zeroconf.Avahi.Test.FakeDBus do
     end
   end
 
+  def handle_call({:start_call, conn_id, owner_pid, method_call, _timeout, token}, _from, state) do
+    if Map.has_key?(state.connections, conn_id) do
+      handle_async_method_call(conn_id, owner_pid, method_call, token, state)
+    else
+      {:reply, {:error, :disconnected}, state}
+    end
+  end
+
+  def handle_call({:cancel_call, conn_id, call_ref}, _from, state) do
+    if Map.has_key?(state.connections, conn_id) do
+      updated = %{
+        state
+        | pending_calls: Map.delete(state.pending_calls, call_ref),
+          trace: [{:cancel_call, call_ref} | state.trace]
+      }
+
+      {:reply, :ok, updated}
+    else
+      {:reply, :ok, state}
+    end
+  end
+
+  def handle_call({:reply_call, call_ref, reply}, _from, state) do
+    case Map.pop(state.pending_calls, call_ref) do
+      {nil, _calls} ->
+        {:reply, {:error, :not_found}, state}
+
+      {entry, next_calls} ->
+        send(entry.owner, {:fake_dbus_call_reply, entry.conn_id, entry.token, reply})
+        {:reply, :ok, %{state | pending_calls: next_calls}}
+    end
+  end
+
   def handle_call({:emit_signal, path, interface, member, body}, _from, state) do
     deliver_matching_signals(state, path, interface, member, body)
     {:reply, :ok, state}
@@ -236,6 +308,7 @@ defmodule Zeroconf.Avahi.Test.FakeDBus do
       | connections: %{},
         objects: %{},
         matches: %{},
+        pending_calls: %{},
         trace: [{:disconnected, reason} | state.trace]
     }
 
@@ -245,6 +318,41 @@ defmodule Zeroconf.Avahi.Test.FakeDBus do
   # ---------------------------------------------------------------------------
   # Method call handlers
   # ---------------------------------------------------------------------------
+
+  defp handle_async_method_call(conn_id, owner_pid, %{member: member} = call, token, state) do
+    state = %{state | trace: [{:call, call} | state.trace]}
+    call_ref = make_ref()
+
+    case pop_script(state, member) do
+      {{:stall, notify_pid}, next_state} ->
+        entry = %{conn_id: conn_id, owner: owner_pid, token: token, call: call}
+
+        updated = %{
+          next_state
+          | pending_calls: Map.put(next_state.pending_calls, call_ref, entry)
+        }
+
+        if is_pid(notify_pid) do
+          send(notify_pid, {:fake_dbus_stalled_call, call_ref, conn_id, owner_pid, token})
+        end
+
+        {:reply, {:ok, call_ref}, updated}
+
+      {{:reply, reply}, next_state} ->
+        send(owner_pid, {:fake_dbus_call_reply, conn_id, token, reply})
+        {:reply, {:ok, call_ref}, next_state}
+
+      {{:callback, fun}, next_state} when is_function(fun, 2) ->
+        {reply, updated_state} = fun.(call, next_state)
+        send(owner_pid, {:fake_dbus_call_reply, conn_id, token, reply})
+        {:reply, {:ok, call_ref}, updated_state}
+
+      {:default, next_state} ->
+        {:reply, reply, updated_state} = default_method_reply(conn_id, call, next_state)
+        send(owner_pid, {:fake_dbus_call_reply, conn_id, token, reply})
+        {:reply, {:ok, call_ref}, updated_state}
+    end
+  end
 
   defp handle_method_call(conn_id, %{member: member} = call, state) do
     state = %{state | trace: [{:call, call} | state.trace]}

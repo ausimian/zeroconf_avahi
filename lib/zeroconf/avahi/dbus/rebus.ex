@@ -77,6 +77,45 @@ defmodule Zeroconf.Avahi.DBus.Rebus do
   end
 
   @impl Zeroconf.Avahi.DBus
+  def start_call(%{pid: pid}, method_call, timeout, token) when is_map(method_call) do
+    ms = normalize_timeout(timeout)
+    caller = self()
+
+    with {:ok, message} <- build_method_call(method_call) do
+      worker =
+        spawn(fn ->
+          reply =
+            try do
+              case Rebus.call(pid, message, ms) do
+                {:ok, %Rebus.Message{type: :method_return, body: body}} ->
+                  {:ok, body}
+
+                {:error, {:dbus_error, %Rebus.Message{header_fields: headers, body: body}}} ->
+                  {:error, format_dbus_error(headers, body)}
+
+                {:error, reason} ->
+                  {:error, reason}
+              end
+            catch
+              :exit, _reason -> {:error, :disconnected}
+            end
+
+          send(caller, {:rebus_call_reply, token, reply})
+        end)
+
+      {:ok, worker}
+    end
+  end
+
+  @impl Zeroconf.Avahi.DBus
+  def cancel_call(_conn, worker) when is_pid(worker) do
+    Process.exit(worker, :kill)
+    :ok
+  end
+
+  def cancel_call(_conn, _other), do: :ok
+
+  @impl Zeroconf.Avahi.DBus
   def add_match(%{pid: pid, match_timeout: timeout}, rule_map) when is_map(rule_map) do
     ms = normalize_timeout(timeout)
     deadline = System.monotonic_time(:millisecond) + ms
@@ -114,6 +153,10 @@ defmodule Zeroconf.Avahi.DBus.Rebus do
        member: Map.get(headers, :member, ""),
        body: body
      }}
+  end
+
+  def handle_msg(_conn, {:rebus_call_reply, token, result}) do
+    {:call_reply, token, result}
   end
 
   def handle_msg(_conn, _msg), do: :ignore

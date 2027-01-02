@@ -24,6 +24,9 @@ defmodule Zeroconf.Avahi.DBus do
   @typedoc "Opaque match-rule subscription reference returned by `c:add_match/2`."
   @type match_ref :: term()
 
+  @typedoc "Opaque in-flight asynchronous method call reference returned by `c:start_call/4`."
+  @type call_ref :: term()
+
   @typedoc """
   Structured D-Bus signal match rule criteria.
 
@@ -55,6 +58,7 @@ defmodule Zeroconf.Avahi.DBus do
   @typedoc "Result of classifying an inbound process message with `c:handle_msg/2`."
   @type message_event ::
           {:signal, match_ref(), signal()}
+          | {:call_reply, token :: term(), {:ok, [term()]} | {:error, call_error()}}
           | {:disconnected, reason :: term()}
           | :ignore
 
@@ -88,7 +92,26 @@ defmodule Zeroconf.Avahi.DBus do
 
   @doc """
   Classifies an inbound process message delivered to the connection owner as a
-  subscribed signal, a fatal disconnect, or an unrelated message (`:ignore`).
+  subscribed signal, an asynchronous call reply, a fatal disconnect, or an
+  unrelated message (`:ignore`).
   """
   @callback handle_msg(conn(), msg :: term()) :: message_event()
+
+  @doc """
+  Optional callback starting an asynchronous D-Bus method call without blocking
+  the calling process.
+
+  When the call completes, the transport delivers a message to the calling
+  process that `c:handle_msg/2` classifies as `{:call_reply, token, result}`.
+  """
+  @callback start_call(conn(), Messages.method_call(), timeout(), token :: term()) ::
+              {:ok, call_ref()} | {:error, term()}
+
+  @doc """
+  Optional callback cancelling an in-flight asynchronous D-Bus method call
+  previously started with `c:start_call/4`.
+  """
+  @callback cancel_call(conn(), call_ref()) :: :ok
+
+  @optional_callbacks start_call: 4, cancel_call: 2
 end
