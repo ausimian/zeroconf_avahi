@@ -1553,6 +1553,66 @@ defmodule Zeroconf.Avahi.ServerTest do
       :ok = Server.stop(server2)
     end
 
+    test "failed cleanup of unpublished EntryGroup with default sink emits no stray avahi_event while preserving established handle notifications" do
+      # 1. Pending EntryGroup cancellation with failed Free() (default sink: nil):
+      #    cancel_pending/3 returns :ok, existing established handle gets {:error, :disconnected},
+      #    and caller receives ZERO {:avahi_event, unpublished_id, _} messages.
+      {bus1, server1} =
+        start_server(watch_daemon: false, bus_opts: [auto_establish?: false])
+
+      FakeDBus.set_script(bus1, "Commit", [
+        {:callback,
+         fn %{path: path}, st ->
+           send_state(st, path, Flags.entry_group_established(), "")
+           {{:ok, []}, st}
+         end}
+      ])
+
+      assert {:ok, est_id, {:service, _}} =
+               Server.register_service(server1, %{@service_spec | name: "Established"})
+
+      # Start an unpublished pending EntryGroup owned by self() and make its Free() time out.
+      tok = make_ref()
+
+      :ok =
+        Server.start_register_service(
+          server1,
+          tok,
+          %{@service_spec | name: "Unpublished"},
+          deadline: :infinity
+        )
+
+      wait_until(fn -> map_size(FakeDBus.active_objects(bus1)) == 2 end)
+      FakeDBus.set_script(bus1, "Free", [{:reply, {:error, :timeout}}])
+
+      assert :ok = Server.cancel_pending(server1, tok, 5_000)
+      assert_receive {:avahi_event, ^est_id, {:error, :disconnected}}, 500
+      refute_receive {:avahi_event, _, _}, 50
+      refute_receive {:avahi_pending_reply, ^tok, _}, 50
+      refute :sys.get_state(server1).connected?
+      assert FakeDBus.active_objects(bus1) == %{}
+      assert FakeDBus.active_matches(bus1) == %{}
+      :ok = Server.stop(server1)
+
+      # 2. Pending synchronous EntryGroup registration timeout with failed Free() (default sink: nil):
+      #    caller receives {:error, :timeout} and ZERO {:avahi_event, unpublished_id, _} messages.
+      {bus2, server2} =
+        start_server(
+          watch_daemon: false,
+          bus_opts: [auto_establish?: false],
+          call_timeout: 25
+        )
+
+      FakeDBus.set_script(bus2, "Free", [{:reply, {:error, :timeout}}])
+
+      assert {:error, :timeout} = Server.register_service(server2, @service_spec)
+      refute_receive {:avahi_event, _, _}, 50
+      refute :sys.get_state(server2).connected?
+      assert FakeDBus.active_objects(bus2) == %{}
+      assert FakeDBus.active_matches(bus2) == %{}
+      :ok = Server.stop(server2)
+    end
+
     test "ignores malformed signals and frees browser on Failure signal" do
       {bus, server} = start_server()
       {:ok, id} = Server.browse_domains(server, %{browser_type: Flags.domain_browser_browse()})

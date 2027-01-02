@@ -1986,70 +1986,34 @@ defmodule Zeroconf.Avahi.Server do
     end
   end
 
-  defp cancel_handle_entry(
-         state,
-         %{kind: :entry_group, id: handle_id, machine: machine} = entry,
-         notify_waiter?
-       ) do
-    cancel_timer_safe(entry.timer_ref)
-    {next_machine, actions} = EntryGroup.step(machine, :cancel)
-    cleared = clear_entry_token(state, entry)
-
-    updated =
-      put_entry(cleared, %{
-        entry
-        | waiter: nil,
-          timer_ref: nil,
-          token: nil,
-          deadline: :infinity,
-          machine: next_machine
-      })
-
-    next_state = run_entry_group_actions(updated, handle_id, actions)
-
-    if notify_waiter? do
-      reply_pending_terminal(entry.waiter, entry.token, {:error, :cancelled})
-    end
-
-    next_state
-  end
-
   defp cancel_handle_entry(state, entry, notify_waiter?) do
     cancel_timer_safe(entry.timer_ref)
-    next_state = free_and_delete_handle(state, entry)
+    next_state = free_handle_on_cancel(state, entry)
 
     if notify_waiter? do
       reply_pending_terminal(entry.waiter, entry.token, {:error, :cancelled})
     end
 
-    next_state
-  end
-
-  defp timeout_handle_entry(state, %{kind: :entry_group, id: handle_id, machine: machine} = entry) do
-    cancel_timer_safe(entry.timer_ref)
-    {next_machine, actions} = EntryGroup.step(machine, :cancel)
-    cleared = clear_entry_token(state, entry)
-
-    updated =
-      put_entry(cleared, %{
-        entry
-        | waiter: nil,
-          timer_ref: nil,
-          token: nil,
-          deadline: :infinity,
-          machine: next_machine
-      })
-
-    next_state = run_entry_group_actions(updated, handle_id, actions)
-    reply_pending_terminal(entry.waiter, entry.token, {:error, :timeout})
     next_state
   end
 
   defp timeout_handle_entry(state, entry) do
     cancel_timer_safe(entry.timer_ref)
-    next_state = free_and_delete_handle(state, entry)
+    next_state = free_handle_on_cancel(state, entry)
     reply_pending_terminal(entry.waiter, entry.token, {:error, :timeout})
     next_state
+  end
+
+  defp free_handle_on_cancel(state, %{kind: :entry_group, machine: machine} = entry)
+       when machine != nil do
+    case EntryGroup.step(machine, :cancel) do
+      {_freed, []} -> delete_handle(state, entry)
+      {_freed, _actions} -> free_and_delete_handle(state, entry)
+    end
+  end
+
+  defp free_handle_on_cancel(state, entry) do
+    free_and_delete_handle(state, entry)
   end
 
   defp free_and_delete_handle(state, entry) do
