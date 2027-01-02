@@ -1,7 +1,7 @@
 defmodule Zeroconf.AvahiTest do
   use ExUnit.Case, async: true
 
-  import Bitwise, only: [band: 2]
+  import Bitwise, only: [band: 2, bor: 2]
 
   alias Zeroconf.Avahi.Codec.{Flags, Messages}
   alias Zeroconf.Avahi.Test.{FakeDBus, LayerDependencies}
@@ -78,31 +78,120 @@ defmodule Zeroconf.AvahiTest do
       assert FakeDBus.active_objects(bus) == %{}
     end
 
-    test "register_alias sets AVAHI_PUBLISH_NO_REVERSE and supports IPv4 and IPv6" do
+    test "register_alias publishes A/AAAA via AddRecord honoring shared, ttl, collision, update_record, and cancel" do
       {bus, zc} = start_zeroconf()
 
+      ipv4_bytes = [192, 168, 1, 50]
+      ipv4_updated = <<192, 168, 1, 51>>
+      ipv6_bytes = [0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+      ipv6_updated = <<0x20, 0x01, 0x0D, 0xB8, 0::80, 0x00, 0x02>>
+
+      # Default unique IPv4 alias (shared: false, default ttl: 120)
       assert {:ok, r4} =
                Zeroconf.register_alias(zc, "alias4.local", {192, 168, 1, 50}, interface_index: 4)
 
+      # Shared IPv6 alias with explicit ttl: 300
       assert {:ok, r6} =
                Zeroconf.register_alias(zc, "alias6.local", {0xFE80, 0, 0, 0, 0, 0, 0, 1},
-                 interface_index: 4
+                 interface_index: 4,
+                 shared: true,
+                 ttl: 300
                )
+
+      # In-place update_record/4 on both unique IPv4 and shared IPv6 alias handles
+      assert :ok = Zeroconf.update_record(zc, r4, ipv4_updated, ttl: 60)
+      assert :ok = Zeroconf.update_record(zc, r6, ipv6_updated, ttl: 90)
+
+      # Synchronous collision on unique alias returns {:error, :collision} and frees EntryGroup
+      FakeDBus.set_script(bus, "AddRecord", [
+        {:reply, {:error, {:dbus_error, {Messages.collision_error(), "local collision"}}}}
+      ])
+
+      assert {:error, :collision} =
+               Zeroconf.register_alias(zc, "alias4.local", {192, 168, 1, 52}, interface_index: 4)
+
+      # Invalid IP and TTL rejected before any D-Bus call
+      trace_before_invalid = FakeDBus.trace(bus)
+
+      assert {:error, %Error{reason: :invalid_rdata}} =
+               Zeroconf.register_alias(zc, "bad-ip.local", :not_an_ip)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:ttl, 0}}} =
+               Zeroconf.register_alias(zc, "bad-ttl.local", {192, 168, 1, 50}, ttl: 0)
+
+      assert FakeDBus.trace(bus) == trace_before_invalid
 
       trace = FakeDBus.trace(bus)
 
+      # Must never invoke AddAddress (AddRecord publishes forward A/AAAA without reverse PTR)
+      refute Enum.any?(trace, &match?({:call, %{member: "AddAddress"}}, &1))
+
+      unique_flag = Flags.publish_unique()
+      shared_flag = Flags.publish_allow_multiple()
+      unique_update_flag = bor(unique_flag, Flags.publish_update())
+      shared_update_flag = bor(shared_flag, Flags.publish_update())
+
       assert Enum.any?(trace, fn
                {:call,
-                %{member: "AddAddress", args: [4, -1, flags, "alias4.local", "192.168.1.50"]}} ->
-                 band(flags, Flags.publish_no_reverse()) == Flags.publish_no_reverse()
+                %{
+                  member: "AddRecord",
+                  args: [4, -1, ^unique_flag, "alias4.local", 1, 1, 120, ^ipv4_bytes]
+                }} ->
+                 true
 
                _ ->
                  false
              end)
 
       assert Enum.any?(trace, fn
-               {:call, %{member: "AddAddress", args: [4, -1, flags, "alias6.local", "fe80::1"]}} ->
-                 band(flags, Flags.publish_no_reverse()) == Flags.publish_no_reverse()
+               {:call,
+                %{
+                  member: "AddRecord",
+                  args: [4, -1, ^shared_flag, "alias6.local", 1, 28, 300, ^ipv6_bytes]
+                }} ->
+                 true
+
+               _ ->
+                 false
+             end)
+
+      assert Enum.any?(trace, fn
+               {:call,
+                %{
+                  member: "AddRecord",
+                  args: [
+                    4,
+                    -1,
+                    ^unique_update_flag,
+                    "alias4.local",
+                    1,
+                    1,
+                    60,
+                    [192, 168, 1, 51]
+                  ]
+                }} ->
+                 true
+
+               _ ->
+                 false
+             end)
+
+      assert Enum.any?(trace, fn
+               {:call,
+                %{
+                  member: "AddRecord",
+                  args: [
+                    4,
+                    -1,
+                    ^shared_update_flag,
+                    "alias6.local",
+                    1,
+                    28,
+                    90,
+                    [0x20, 0x01, 0x0D, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
+                  ]
+                }} ->
+                 true
 
                _ ->
                  false
@@ -110,6 +199,34 @@ defmodule Zeroconf.AvahiTest do
 
       assert :ok = Zeroconf.cancel(zc, r4)
       assert :ok = Zeroconf.cancel(zc, r6)
+      assert FakeDBus.active_objects(bus) == %{}
+    end
+
+    test "register_alias async EntryGroup StateChanged collision returns {:error, :collision} and frees group" do
+      {bus, zc} = start_zeroconf(bus_opts: [auto_establish?: false])
+
+      task =
+        Task.async(fn ->
+          Zeroconf.register_alias(zc, "conflict.local", {192, 0, 2, 10})
+        end)
+
+      wait_until(fn ->
+        Enum.any?(FakeDBus.active_objects(bus), fn {_p, obj} ->
+          obj.interface == Messages.entry_group_interface()
+        end)
+      end)
+
+      eg_path = path_for(FakeDBus.active_objects(bus), Messages.entry_group_interface())
+
+      FakeDBus.emit_signal(
+        bus,
+        eg_path,
+        Messages.entry_group_interface(),
+        "StateChanged",
+        [Flags.entry_group_collision(), "network conflict"]
+      )
+
+      assert {:error, :collision} = Task.await(task, 2_000)
       assert FakeDBus.active_objects(bus) == %{}
     end
 
@@ -2157,6 +2274,26 @@ defmodule Zeroconf.AvahiTest do
         Zeroconf.Avahi.init(dbus: FakeDBus, dbus_opts: [bus: bus], watch_daemon: false)
 
       trace_before_direct = FakeDBus.trace(bus)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:ttl, 0x1_0000_0000}},
+              ^backend_state} =
+               Zeroconf.Avahi.register_alias(
+                 "alias.local",
+                 {192, 168, 1, 50},
+                 [ttl: 0x1_0000_0000],
+                 backend_state
+               )
+
+      assert {:error, %Error{reason: :invalid_rdata, detail: :invalid_ip}, ^backend_state} =
+               Zeroconf.Avahi.register_alias("alias.local", :bad_ip, [], backend_state)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:shared, :yes}}, ^backend_state} =
+               Zeroconf.Avahi.register_alias(
+                 "alias.local",
+                 {192, 168, 1, 50},
+                 [shared: :yes],
+                 backend_state
+               )
 
       assert {:error, %Error{reason: :invalid_option, detail: {:ttl, 0x1_0000_0000}},
               ^backend_state} =

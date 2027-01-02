@@ -63,6 +63,23 @@ defmodule Zeroconf.Avahi do
       reported `AllForNow`, retiring both on terminal failure, and freeing both
       on cancellation, timeout, or owner exit.
 
+  ## Host Alias Registration (`register_alias/4`)
+
+  `register_alias/4` publishes forward `IN` `A` (4-byte IPv4) or `IN` `AAAA`
+  (16-byte IPv6) records via `EntryGroup.AddRecord` rather than `AddAddress`:
+
+    * `shared: false` (default) sets `AVAHI_PUBLISH_UNIQUE` so conflicting
+      registrations for the same alias hostname and record type return
+      `{:error, :collision}`.
+    * `shared: true` sets `AVAHI_PUBLISH_ALLOW_MULTIPLE` so multiple addresses
+      can be published under the same alias hostname.
+    * `:ttl` (default `120`, range `1..0xFFFF_FFFF`) is passed directly to
+      `AddRecord`.
+    * Alias handles support in-place updates via `update_record/4`
+      (`AddRecord` with `AVAHI_PUBLISH_UPDATE`).
+    * Because `AddRecord` only publishes the forward `A` or `AAAA` record, it
+      never creates or overwrites reverse PTR entries for the IP address.
+
   ## Dual-Stack Event Coalescing
 
   On dual-stack interfaces, `avahi-daemon` emits separate `ItemNew` and
@@ -95,7 +112,7 @@ defmodule Zeroconf.Avahi do
   alias Zeroconf.Avahi.DBus.Rebus, as: RebusTransport
   alias Zeroconf.Avahi.Server
   alias Zeroconf.Codec.{Rdata, Txt}
-  alias Zeroconf.{Error, Instance, Record, Service}
+  alias Zeroconf.{Error, Instance, Options, Record, Service}
 
   @init_opt_keys [:dbus, :dbus_opts, :call_timeout, :max_retries, :watch_daemon]
   @default_call_timeout 5_000
@@ -128,7 +145,6 @@ defmodule Zeroconf.Avahi do
 
   @type handle_kind ::
           :service
-          | :alias
           | :record
           | watcher_kind()
           | {:host_watch, host_watch_group()}
@@ -137,7 +153,6 @@ defmodule Zeroconf.Avahi do
 
   @type pending_kind ::
           {:register_service, String.t()}
-          | :register_alias
           | :register_record
           | {:watcher, watcher_kind()}
           | {:host_watch, pending_host_watch()}
@@ -306,25 +321,29 @@ defmodule Zeroconf.Avahi do
   @impl Zeroconf.Backend
   def register_alias(hostname, ip, opts, %__MODULE__{} = state) do
     if_idx = Keyword.get(opts, :interface_index, 0)
-    deadline = call_deadline(opts, state.call_timeout)
+    ttl = Keyword.get(opts, :ttl, Flags.default_ttl_host_name())
+    shared = Keyword.get(opts, :shared, false)
 
-    spec = %{
-      interface: Flags.interface_from_index(if_idx),
-      protocol: Flags.proto_unspec(),
-      flags: Flags.alias_publish_flags(),
-      name: hostname,
-      address: format_ip(ip)
-    }
+    with :ok <- Options.validate_non_empty_binary(hostname, :hostname),
+         :ok <- Options.validate_interface_index(if_idx),
+         :ok <- Options.validate_publish_ttl(ttl),
+         :ok <- validate_boolean(shared, :shared),
+         {:ok, rr_type, rdata} <- Rdata.encode_ip(ip) do
+      spec = %{
+        interface: Flags.interface_from_index(if_idx),
+        protocol: Flags.proto_unspec(),
+        flags: Flags.record_publish_flags(shared: shared),
+        name: hostname,
+        class: Flags.dns_class_in(),
+        type: host_rr_type_code(rr_type),
+        ttl: ttl,
+        rdata: rdata
+      }
 
-    if deadline_expired?(deadline) do
-      {:error, to_error(:timeout), state}
+      do_register_record(state, spec, call_deadline(opts, state.call_timeout))
     else
-      reg_opts = [deadline: deadline]
-      token = make_ref()
-      :ok = Server.start_register_alias(state.server, token, spec, reg_opts)
-
-      {:pending, token,
-       put_pending(state, token, :register_alias, deadline, @pending_timeout_grace)}
+      {:error, reason} ->
+        {:error, to_error(reason), state}
     end
   end
 
@@ -652,10 +671,6 @@ defmodule Zeroconf.Avahi do
      put_handle(state, handle_id, :service)}
   end
 
-  defp translate_pending_reply(state, token, :register_alias, {:ok, handle_id, {:alias, _est}}) do
-    {:ok, [{:pending_reply, token, {:handle, handle_id}}], put_handle(state, handle_id, :alias)}
-  end
-
   defp translate_pending_reply(state, token, :register_record, {:ok, handle_id, {:record, _est}}) do
     {:ok, [{:pending_reply, token, {:handle, handle_id}}], put_handle(state, handle_id, :record)}
   end
@@ -692,7 +707,7 @@ defmodule Zeroconf.Avahi do
   end
 
   defp translate_pending_reply(state, token, kind, {:error, :collision})
-       when kind in [:register_alias, :register_record] or elem(kind, 0) == :register_service do
+       when kind == :register_record or elem(kind, 0) == :register_service do
     {:ok, [{:pending_reply, token, {:error, :collision}}], state}
   end
 

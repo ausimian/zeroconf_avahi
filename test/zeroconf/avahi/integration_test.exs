@@ -143,40 +143,201 @@ defmodule Zeroconf.Avahi.IntegrationTest do
       assert :ok = Zeroconf.cancel(zc, reg_ref)
     end
 
-    test "registers .local host aliases with AVAHI_PUBLISH_NO_REVERSE and resolves them to IP tuples" do
+    test "registers IPv4 and IPv6 .local host aliases without overwriting reverse PTR mappings" do
       zc = start_zeroconf(backend: Zeroconf.Avahi)
       token = unique_token()
-      static_alias = "zc-alias-#{token}.local"
-      static_ip = {192, 0, 2, 42}
+      static_alias4 = "zc-alias4-#{token}.local"
+      static_ip4 = {192, 0, 2, 42}
+      static_alias6 = "zc-alias6-#{token}.local"
+      static_ip6 = {0x2001, 0x0DB8, 0, 0, 0, 0, 0, 0x0042}
 
-      assert {:ok, alias_ref} = Zeroconf.register_alias(zc, static_alias, static_ip)
+      assert {:ok, alias4_ref} = Zeroconf.register_alias(zc, static_alias4, static_ip4, ttl: 180)
+      assert {:ok, alias6_ref} = Zeroconf.register_alias(zc, static_alias6, static_ip6, ttl: 180)
 
-      assert [^static_ip] =
+      assert [^static_ip4] =
                zc
-               |> Zeroconf.resolve_host(static_alias, timeout: @resolve_timeout, family: :inet)
+               |> Zeroconf.resolve_host(static_alias4, timeout: @resolve_timeout, family: :inet)
                |> Enum.take(1)
 
-      # Also alias the daemon's own active local IP to verify AVAHI_PUBLISH_NO_REVERSE:
-      # without NO_REVERSE, Avahi would reject this due to reverse PTR collision or
-      # overwrite the host's reverse PTR entry.
-      {host_name, host_ip} = discover_local_host_ip(zc, token)
-      host_alias = "zc-host-alias-#{token}.local"
-
-      assert {:ok, host_alias_ref} = Zeroconf.register_alias(zc, host_alias, host_ip)
-
-      assert [^host_ip] =
+      assert [^static_ip6] =
                zc
-               |> Zeroconf.resolve_host(host_alias, timeout: @resolve_timeout)
+               |> Zeroconf.resolve_host(static_alias6, timeout: @resolve_timeout, family: :inet6)
                |> Enum.take(1)
 
-      assert {:ok, reversed_host} =
-               Zeroconf.resolve_address(zc, host_ip, timeout: @resolve_timeout)
+      # Also alias the daemon's own active local IPv4 (and any global IPv6) to verify
+      # AddRecord publishes only forward A/AAAA and never creates or overwrites reverse PTRs.
+      {host_name, host_ip4} = discover_local_host_ip(zc, token)
+      host_alias4 = "zc-host-alias4-#{token}.local"
 
-      assert matches_host?(reversed_host, host_name)
-      refute String.downcase(reversed_host) == String.downcase(host_alias)
+      assert {:ok, host_alias4_ref} = Zeroconf.register_alias(zc, host_alias4, host_ip4)
 
-      assert :ok = Zeroconf.cancel(zc, host_alias_ref)
-      assert :ok = Zeroconf.cancel(zc, alias_ref)
+      assert [^host_ip4] =
+               zc
+               |> Zeroconf.resolve_host(host_alias4, timeout: @resolve_timeout, family: :inet)
+               |> Enum.take(1)
+
+      assert {:ok, reversed_host4} =
+               Zeroconf.resolve_address(zc, host_ip4, timeout: @resolve_timeout)
+
+      assert matches_host?(reversed_host4, host_name)
+      refute String.downcase(reversed_host4) == String.downcase(host_alias4)
+
+      host_alias6_refs =
+        for {host_ip6, idx} <- Enum.with_index(discover_global_ipv6_ips(zc, host_name)) do
+          host_alias6 = "zc-host-alias6-#{idx}-#{token}.local"
+          assert {:ok, ref} = Zeroconf.register_alias(zc, host_alias6, host_ip6)
+
+          assert [^host_ip6] =
+                   zc
+                   |> Zeroconf.resolve_host(host_alias6,
+                     timeout: @resolve_timeout,
+                     family: :inet6
+                   )
+                   |> Enum.take(1)
+
+          assert {:ok, reversed_host6} =
+                   Zeroconf.resolve_address(zc, host_ip6, timeout: @resolve_timeout)
+
+          assert matches_host?(reversed_host6, host_name)
+          refute String.downcase(reversed_host6) == String.downcase(host_alias6)
+          ref
+        end
+
+      Enum.each(host_alias6_refs, &assert(:ok == Zeroconf.cancel(zc, &1)))
+      assert :ok = Zeroconf.cancel(zc, host_alias4_ref)
+      assert :ok = Zeroconf.cancel(zc, alias6_ref)
+      assert :ok = Zeroconf.cancel(zc, alias4_ref)
+    end
+
+    test "register_alias honors unique collisions, shared multi-address, update_record, and cancellation for IPv4 and IPv6" do
+      zc = start_zeroconf(backend: Zeroconf.Avahi)
+      avahi_server = :sys.get_state(zc).backend_state.server
+      token = unique_token()
+
+      # 1. IPv4 unique alias (default shared: false): collision, live update_record, and withdrawal
+      u4_alias = "zc-u4-#{token}.local"
+      ip4_1 = {192, 0, 2, 141}
+      ip4_2 = {192, 0, 2, 142}
+      {:ok, rdata4_1} = Rdata.encode_a(ip4_1)
+      {:ok, rdata4_2} = Rdata.encode_a(ip4_2)
+
+      assert {:ok, u4_ref} = Zeroconf.register_alias(zc, u4_alias, ip4_1, ttl: 180)
+      assert {:error, :collision} = Zeroconf.register_alias(zc, u4_alias, ip4_2, ttl: 180)
+
+      assert MapSet.new(Zeroconf.resolve_host(zc, u4_alias, family: :inet, timeout: 1_500)) ==
+               MapSet.new([ip4_1])
+
+      assert [%Record{name: ^u4_alias, type: :a, rdata: ^rdata4_1}] =
+               zc
+               |> Zeroconf.query_record(u4_alias, :a, timeout: 1_500)
+               |> Enum.uniq_by(& &1.rdata)
+
+      assert :ok = Zeroconf.update_record(zc, u4_ref, rdata4_2, ttl: 60)
+
+      # Wait for RFC 6762 §10.1 1-second goodbye cache expiry to clear the old A record.
+      eventually_value(fn ->
+        ips = MapSet.new(Zeroconf.resolve_host(zc, u4_alias, family: :inet, timeout: 500))
+        if ips == MapSet.new([ip4_2]), do: {:ok, ips}, else: :retry
+      end)
+
+      assert [%Record{name: ^u4_alias, type: :a, rdata: ^rdata4_2}] =
+               zc
+               |> Zeroconf.query_record(u4_alias, :a, timeout: 1_500)
+               |> Enum.uniq_by(& &1.rdata)
+
+      assert :ok = Zeroconf.cancel(zc, u4_ref)
+
+      eventually_value(fn ->
+        case Enum.to_list(Zeroconf.resolve_host(zc, u4_alias, family: :inet, timeout: 300)) do
+          [] -> {:ok, :withdrawn}
+          _still_cached -> :retry
+        end
+      end)
+
+      # 2. IPv6 unique alias (default shared: false): collision, live update_record, and withdrawal
+      u6_alias = "zc-u6-#{token}.local"
+      ip6_1 = {0x2001, 0x0DB8, 0, 0, 0, 0, 0, 0x0141}
+      ip6_2 = {0x2001, 0x0DB8, 0, 0, 0, 0, 0, 0x0142}
+      {:ok, rdata6_1} = Rdata.encode_aaaa(ip6_1)
+      {:ok, rdata6_2} = Rdata.encode_aaaa(ip6_2)
+
+      assert {:ok, u6_ref} = Zeroconf.register_alias(zc, u6_alias, ip6_1, ttl: 180)
+      assert {:error, :collision} = Zeroconf.register_alias(zc, u6_alias, ip6_2, ttl: 180)
+
+      assert MapSet.new(Zeroconf.resolve_host(zc, u6_alias, family: :inet6, timeout: 1_500)) ==
+               MapSet.new([ip6_1])
+
+      assert [%Record{name: ^u6_alias, type: :aaaa, rdata: ^rdata6_1}] =
+               zc
+               |> Zeroconf.query_record(u6_alias, :aaaa, timeout: 1_500)
+               |> Enum.uniq_by(& &1.rdata)
+
+      assert :ok = Zeroconf.update_record(zc, u6_ref, rdata6_2, ttl: 90)
+
+      eventually_value(fn ->
+        ips = MapSet.new(Zeroconf.resolve_host(zc, u6_alias, family: :inet6, timeout: 500))
+        if ips == MapSet.new([ip6_2]), do: {:ok, ips}, else: :retry
+      end)
+
+      assert [%Record{name: ^u6_alias, type: :aaaa, rdata: ^rdata6_2}] =
+               zc
+               |> Zeroconf.query_record(u6_alias, :aaaa, timeout: 1_500)
+               |> Enum.uniq_by(& &1.rdata)
+
+      assert :ok = Zeroconf.cancel(zc, u6_ref)
+
+      eventually_value(fn ->
+        case Enum.to_list(Zeroconf.resolve_host(zc, u6_alias, family: :inet6, timeout: 300)) do
+          [] -> {:ok, :withdrawn}
+          _still_cached -> :retry
+        end
+      end)
+
+      # 3. Shared IPv4 and IPv6 aliases (shared: true): multiple addresses coexist and resolve
+      s4_alias = "zc-s4-#{token}.local"
+      ip4_a = {192, 0, 2, 151}
+      ip4_b = {192, 0, 2, 152}
+      {:ok, rdata4_a} = Rdata.encode_a(ip4_a)
+      {:ok, rdata4_b} = Rdata.encode_a(ip4_b)
+
+      assert {:ok, s4_ref1} =
+               Zeroconf.register_alias(zc, s4_alias, ip4_a, shared: true, ttl: 150)
+
+      assert {:ok, s4_ref2} =
+               Zeroconf.register_alias(zc, s4_alias, ip4_b, shared: true, ttl: 150)
+
+      assert MapSet.new(Zeroconf.resolve_host(zc, s4_alias, family: :inet, timeout: 1_500)) ==
+               MapSet.new([ip4_a, ip4_b])
+
+      assert zc
+             |> Zeroconf.query_record(s4_alias, :a, timeout: 1_500)
+             |> MapSet.new(& &1.rdata) == MapSet.new([rdata4_a, rdata4_b])
+
+      s6_alias = "zc-s6-#{token}.local"
+      ip6_a = {0x2001, 0x0DB8, 0, 0, 0, 0, 0, 0x0151}
+      ip6_b = {0x2001, 0x0DB8, 0, 0, 0, 0, 0, 0x0152}
+      {:ok, rdata6_a} = Rdata.encode_aaaa(ip6_a)
+      {:ok, rdata6_b} = Rdata.encode_aaaa(ip6_b)
+
+      assert {:ok, s6_ref1} =
+               Zeroconf.register_alias(zc, s6_alias, ip6_a, shared: true, ttl: 150)
+
+      assert {:ok, s6_ref2} =
+               Zeroconf.register_alias(zc, s6_alias, ip6_b, shared: true, ttl: 150)
+
+      assert MapSet.new(Zeroconf.resolve_host(zc, s6_alias, family: :inet6, timeout: 1_500)) ==
+               MapSet.new([ip6_a, ip6_b])
+
+      assert zc
+             |> Zeroconf.query_record(s6_alias, :aaaa, timeout: 1_500)
+             |> MapSet.new(& &1.rdata) == MapSet.new([rdata6_a, rdata6_b])
+
+      assert :ok = Zeroconf.cancel(zc, s6_ref2)
+      assert :ok = Zeroconf.cancel(zc, s6_ref1)
+      assert :ok = Zeroconf.cancel(zc, s4_ref2)
+      assert :ok = Zeroconf.cancel(zc, s4_ref1)
+
+      assert_clean_live_handles(zc, avahi_server)
     end
 
     test "returns {:error, :collision} when auto_rename: false and renames when auto_rename: true" do
