@@ -2997,6 +2997,521 @@ defmodule Zeroconf.AvahiTest do
     end
   end
 
+  describe "dual-stack protocol event coalescing (A12)" do
+    test "browse_services coalesces IPv4 and IPv6 add/remove on one interface and handles duplicates idempotently" do
+      {bus, zc} = start_zeroconf()
+      avahi_server = :sys.get_state(zc).backend_state.server
+      iface = Messages.service_browser_interface()
+
+      assert {:ok, ref} = Zeroconf.browse_services(zc, "_http._tcp")
+      s_path = path_for(FakeDBus.active_objects(bus), iface)
+
+      expected = %Instance{
+        name: "Printer",
+        type: "_http._tcp",
+        domain: "local",
+        interface_index: 2
+      }
+
+      # Unknown remove before any add is a safe no-op.
+      FakeDBus.emit_signal(bus, s_path, iface, "ItemRemove", [
+        2,
+        0,
+        "Printer",
+        "_http._tcp",
+        "local",
+        4
+      ])
+
+      refute_receive {:zeroconf, ^ref, {:service_removed, _}}, 20
+
+      # add-v4 -> emits :service_added once.
+      FakeDBus.emit_signal(bus, s_path, iface, "ItemNew", [
+        2,
+        0,
+        "Printer",
+        "_http._tcp",
+        "local",
+        4
+      ])
+
+      assert_receive {:zeroconf, ^ref, {:service_added, ^expected}}
+
+      # Duplicate add-v4 and dual-stack add-v6 are idempotent and emit nothing.
+      FakeDBus.emit_signal(bus, s_path, iface, "ItemNew", [
+        2,
+        0,
+        "Printer",
+        "_http._tcp",
+        "local",
+        4
+      ])
+
+      FakeDBus.emit_signal(bus, s_path, iface, "ItemNew", [
+        2,
+        1,
+        "Printer",
+        "_http._tcp",
+        "local",
+        4
+      ])
+
+      refute_receive {:zeroconf, ^ref, {:service_added, _}}, 20
+
+      # remove-v4 while v6 still exists emits nothing; duplicate remove-v4 is also a no-op.
+      FakeDBus.emit_signal(bus, s_path, iface, "ItemRemove", [
+        2,
+        0,
+        "Printer",
+        "_http._tcp",
+        "local",
+        4
+      ])
+
+      FakeDBus.emit_signal(bus, s_path, iface, "ItemRemove", [
+        2,
+        0,
+        "Printer",
+        "_http._tcp",
+        "local",
+        4
+      ])
+
+      refute_receive {:zeroconf, ^ref, {:service_removed, _}}, 20
+
+      # Final remove-v6 emits :service_removed once and cleans up tracking state.
+      FakeDBus.emit_signal(bus, s_path, iface, "ItemRemove", [
+        2,
+        1,
+        "Printer",
+        "_http._tcp",
+        "local",
+        4
+      ])
+
+      assert_receive {:zeroconf, ^ref, {:service_removed, ^expected}}
+
+      # Duplicate remove-v6 after full removal is a safe no-op.
+      FakeDBus.emit_signal(bus, s_path, iface, "ItemRemove", [
+        2,
+        1,
+        "Printer",
+        "_http._tcp",
+        "local",
+        4
+      ])
+
+      refute_receive {:zeroconf, ^ref, {:service_removed, _}}, 20
+      assert :sys.get_state(zc).backend_state.tracked_items == %{}
+
+      # Re-appearing on IPv6 after full removal emits a fresh :service_added.
+      FakeDBus.emit_signal(bus, s_path, iface, "ItemNew", [
+        2,
+        1,
+        "Printer",
+        "_http._tcp",
+        "local",
+        4
+      ])
+
+      assert_receive {:zeroconf, ^ref, {:service_added, ^expected}}
+
+      assert :ok = Zeroconf.cancel(zc, ref)
+      assert_clean_server_state(bus, zc, avahi_server)
+    end
+
+    test "browse_services tracks independent interfaces separately" do
+      {bus, zc} = start_zeroconf()
+      avahi_server = :sys.get_state(zc).backend_state.server
+      iface = Messages.service_browser_interface()
+
+      assert {:ok, ref} = Zeroconf.browse_services(zc, "_http._tcp")
+      s_path = path_for(FakeDBus.active_objects(bus), iface)
+
+      inst2 = %Instance{name: "Web", type: "_http._tcp", domain: "local", interface_index: 2}
+      inst3 = %Instance{name: "Web", type: "_http._tcp", domain: "local", interface_index: 3}
+
+      FakeDBus.emit_signal(bus, s_path, iface, "ItemNew", [2, 0, "Web", "_http._tcp", "local", 4])
+      FakeDBus.emit_signal(bus, s_path, iface, "ItemNew", [2, 1, "Web", "_http._tcp", "local", 4])
+      FakeDBus.emit_signal(bus, s_path, iface, "ItemNew", [3, 0, "Web", "_http._tcp", "local", 4])
+      FakeDBus.emit_signal(bus, s_path, iface, "ItemNew", [3, 1, "Web", "_http._tcp", "local", 4])
+
+      assert_receive {:zeroconf, ^ref, {:service_added, ^inst2}}
+      assert_receive {:zeroconf, ^ref, {:service_added, ^inst3}}
+      refute_receive {:zeroconf, ^ref, {:service_added, _}}, 20
+
+      # Removing both protocols on interface 2 removes only interface 2; interface 3 stays live.
+      FakeDBus.emit_signal(bus, s_path, iface, "ItemRemove", [
+        2,
+        0,
+        "Web",
+        "_http._tcp",
+        "local",
+        4
+      ])
+
+      refute_receive {:zeroconf, ^ref, {:service_removed, _}}, 20
+
+      FakeDBus.emit_signal(bus, s_path, iface, "ItemRemove", [
+        2,
+        1,
+        "Web",
+        "_http._tcp",
+        "local",
+        4
+      ])
+
+      assert_receive {:zeroconf, ^ref, {:service_removed, ^inst2}}
+      refute_receive {:zeroconf, ^ref, {:service_removed, ^inst3}}, 20
+
+      # Removing v4 on interface 3 keeps interface 3 live until v6 is removed.
+      FakeDBus.emit_signal(bus, s_path, iface, "ItemRemove", [
+        3,
+        0,
+        "Web",
+        "_http._tcp",
+        "local",
+        4
+      ])
+
+      refute_receive {:zeroconf, ^ref, {:service_removed, ^inst3}}, 20
+
+      FakeDBus.emit_signal(bus, s_path, iface, "ItemRemove", [
+        3,
+        1,
+        "Web",
+        "_http._tcp",
+        "local",
+        4
+      ])
+
+      assert_receive {:zeroconf, ^ref, {:service_removed, ^inst3}}
+      refute_receive {:zeroconf, ^ref, _}, 20
+
+      assert :ok = Zeroconf.cancel(zc, ref)
+      assert_clean_server_state(bus, zc, avahi_server)
+    end
+
+    test "browse_service_types, browse_domains, watch_record, and watch_host coalesce duplicate protocol signals" do
+      {bus, zc} = start_zeroconf()
+      avahi_server = :sys.get_state(zc).backend_state.server
+
+      assert {:ok, t_ref} = Zeroconf.browse_service_types(zc)
+      assert {:ok, d_ref} = Zeroconf.browse_domains(zc, type: :browse)
+      assert {:ok, r_ref} = Zeroconf.watch_record(zc, "host.local", :txt)
+      assert {:ok, h_ref} = Zeroconf.Server.watch_host(zc, "host.local", family: :any)
+
+      objs = FakeDBus.active_objects(bus)
+      t_iface = Messages.service_type_browser_interface()
+      d_iface = Messages.domain_browser_interface()
+      r_iface = Messages.record_browser_interface()
+
+      t_path = path_for(objs, t_iface)
+      d_path = path_for(objs, d_iface)
+
+      [r_path, h_path_a, h_path_aaaa] =
+        objs
+        |> Enum.filter(fn {_p, obj} -> obj.interface == r_iface end)
+        |> Enum.map(&elem(&1, 0))
+        |> Enum.sort()
+
+      # 1. browse_service_types: coalesces v4/v6 on interface 2, preserves interface 3 independently.
+      FakeDBus.emit_signal(bus, t_path, t_iface, "ItemNew", [2, 0, "_ssh._tcp", "local", 4])
+      FakeDBus.emit_signal(bus, t_path, t_iface, "ItemNew", [2, 1, "_ssh._tcp", "local", 4])
+      FakeDBus.emit_signal(bus, t_path, t_iface, "ItemNew", [3, 0, "_ssh._tcp", "local", 4])
+
+      assert_receive {:zeroconf, ^t_ref, {:service_type_added, "_ssh._tcp", "local", 2}}
+      assert_receive {:zeroconf, ^t_ref, {:service_type_added, "_ssh._tcp", "local", 3}}
+      refute_receive {:zeroconf, ^t_ref, {:service_type_added, _, _, _}}, 20
+
+      FakeDBus.emit_signal(bus, t_path, t_iface, "ItemRemove", [2, 0, "_ssh._tcp", "local", 4])
+      refute_receive {:zeroconf, ^t_ref, {:service_type_removed, _, _, _}}, 20
+
+      FakeDBus.emit_signal(bus, t_path, t_iface, "ItemRemove", [2, 1, "_ssh._tcp", "local", 4])
+      assert_receive {:zeroconf, ^t_ref, {:service_type_removed, "_ssh._tcp", "local", 2}}
+      refute_receive {:zeroconf, ^t_ref, {:service_type_removed, "_ssh._tcp", "local", 3}}, 20
+
+      # 2. browse_domains: coalesces v4/v6 on interface 2, preserves interface 3 independently.
+      FakeDBus.emit_signal(bus, d_path, d_iface, "ItemNew", [2, 0, "example.local", 4])
+      FakeDBus.emit_signal(bus, d_path, d_iface, "ItemNew", [2, 1, "example.local", 4])
+      FakeDBus.emit_signal(bus, d_path, d_iface, "ItemNew", [3, 1, "example.local", 4])
+
+      assert_receive {:zeroconf, ^d_ref, {:domain_added, "example.local", 2}}
+      assert_receive {:zeroconf, ^d_ref, {:domain_added, "example.local", 3}}
+      refute_receive {:zeroconf, ^d_ref, {:domain_added, _, _}}, 20
+
+      FakeDBus.emit_signal(bus, d_path, d_iface, "ItemRemove", [2, 1, "example.local", 4])
+      refute_receive {:zeroconf, ^d_ref, {:domain_removed, _, _}}, 20
+
+      FakeDBus.emit_signal(bus, d_path, d_iface, "ItemRemove", [2, 0, "example.local", 4])
+      assert_receive {:zeroconf, ^d_ref, {:domain_removed, "example.local", 2}}
+      refute_receive {:zeroconf, ^d_ref, {:domain_removed, "example.local", 3}}, 20
+
+      # 3. watch_record: coalesces v4/v6 for identical %Record{}, preserves interface 3 independently.
+      rec2 = %Record{
+        name: "host.local",
+        type: :txt,
+        class: :in,
+        rdata: <<3, "a=1">>,
+        ttl: nil,
+        interface_index: 2
+      }
+
+      rec3 = %{rec2 | interface_index: 3}
+
+      FakeDBus.emit_signal(bus, r_path, r_iface, "ItemNew", [
+        2,
+        0,
+        "host.local",
+        1,
+        16,
+        [3, ?a, ?=, ?1],
+        4
+      ])
+
+      FakeDBus.emit_signal(bus, r_path, r_iface, "ItemNew", [
+        2,
+        1,
+        "host.local",
+        1,
+        16,
+        [3, ?a, ?=, ?1],
+        4
+      ])
+
+      FakeDBus.emit_signal(bus, r_path, r_iface, "ItemNew", [
+        3,
+        0,
+        "host.local",
+        1,
+        16,
+        [3, ?a, ?=, ?1],
+        4
+      ])
+
+      assert_receive {:zeroconf, ^r_ref, {:record_added, ^rec2}}
+      assert_receive {:zeroconf, ^r_ref, {:record_added, ^rec3}}
+      refute_receive {:zeroconf, ^r_ref, {:record_added, _}}, 20
+
+      FakeDBus.emit_signal(bus, r_path, r_iface, "ItemRemove", [
+        2,
+        0,
+        "host.local",
+        1,
+        16,
+        [3, ?a, ?=, ?1],
+        4
+      ])
+
+      refute_receive {:zeroconf, ^r_ref, {:record_removed, _}}, 20
+
+      FakeDBus.emit_signal(bus, r_path, r_iface, "ItemRemove", [
+        2,
+        1,
+        "host.local",
+        1,
+        16,
+        [3, ?a, ?=, ?1],
+        4
+      ])
+
+      assert_receive {:zeroconf, ^r_ref, {:record_removed, ^rec2}}
+      refute_receive {:zeroconf, ^r_ref, {:record_removed, ^rec3}}, 20
+
+      # 4. watch_host: coalesces v4/v6 transport signals for both A and AAAA RecordBrowsers.
+      ip4 = {192, 168, 1, 50}
+      ip6 = {0xFD00, 0, 0, 0, 0, 0, 0, 1}
+      ip6_bytes = [0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+
+      FakeDBus.emit_signal(bus, h_path_a, r_iface, "ItemNew", [
+        2,
+        0,
+        "host.local",
+        1,
+        1,
+        [192, 168, 1, 50],
+        4
+      ])
+
+      FakeDBus.emit_signal(bus, h_path_a, r_iface, "ItemNew", [
+        2,
+        1,
+        "host.local",
+        1,
+        1,
+        [192, 168, 1, 50],
+        4
+      ])
+
+      FakeDBus.emit_signal(bus, h_path_aaaa, r_iface, "ItemNew", [
+        2,
+        0,
+        "host.local",
+        1,
+        28,
+        ip6_bytes,
+        4
+      ])
+
+      FakeDBus.emit_signal(bus, h_path_aaaa, r_iface, "ItemNew", [
+        2,
+        1,
+        "host.local",
+        1,
+        28,
+        ip6_bytes,
+        4
+      ])
+
+      assert_receive {:zeroconf, ^h_ref, {:address_added, ^ip4, 2}}
+      assert_receive {:zeroconf, ^h_ref, {:address_added, ^ip6, 2}}
+      refute_receive {:zeroconf, ^h_ref, {:address_added, _, _}}, 20
+
+      FakeDBus.emit_signal(bus, h_path_a, r_iface, "ItemRemove", [
+        2,
+        0,
+        "host.local",
+        1,
+        1,
+        [192, 168, 1, 50],
+        4
+      ])
+
+      FakeDBus.emit_signal(bus, h_path_aaaa, r_iface, "ItemRemove", [
+        2,
+        1,
+        "host.local",
+        1,
+        28,
+        ip6_bytes,
+        4
+      ])
+
+      refute_receive {:zeroconf, ^h_ref, {:address_removed, _, _}}, 20
+
+      FakeDBus.emit_signal(bus, h_path_a, r_iface, "ItemRemove", [
+        2,
+        1,
+        "host.local",
+        1,
+        1,
+        [192, 168, 1, 50],
+        4
+      ])
+
+      FakeDBus.emit_signal(bus, h_path_aaaa, r_iface, "ItemRemove", [
+        2,
+        0,
+        "host.local",
+        1,
+        28,
+        ip6_bytes,
+        4
+      ])
+
+      assert_receive {:zeroconf, ^h_ref, {:address_removed, ^ip4, 2}}
+      assert_receive {:zeroconf, ^h_ref, {:address_removed, ^ip6, 2}}
+      refute_receive {:zeroconf, ^h_ref, {:address_removed, _, _}}, 20
+
+      Enum.each([t_ref, d_ref, r_ref, h_ref], &assert(:ok == Zeroconf.cancel(zc, &1)))
+      assert_clean_server_state(bus, zc, avahi_server)
+    end
+
+    test "per-handle coalescing state is cleared on cancel, terminal failure, and disconnect" do
+      s_iface = Messages.service_browser_interface()
+      r_iface = Messages.record_browser_interface()
+
+      # 1. Cancel clears only the cancelled handle's tracked_items.
+      {bus1, zc1} = start_zeroconf()
+      avahi_server1 = :sys.get_state(zc1).backend_state.server
+
+      assert {:ok, ref_a} = Zeroconf.browse_services(zc1, "_http._tcp")
+      assert {:ok, ref_b} = Zeroconf.browse_services(zc1, "_ssh._tcp")
+
+      [path_a, path_b] = FakeDBus.active_objects(bus1) |> Map.keys() |> Enum.sort()
+
+      FakeDBus.emit_signal(bus1, path_a, s_iface, "ItemNew", [
+        2,
+        0,
+        "Web",
+        "_http._tcp",
+        "local",
+        4
+      ])
+
+      FakeDBus.emit_signal(bus1, path_b, s_iface, "ItemNew", [
+        2,
+        0,
+        "Box",
+        "_ssh._tcp",
+        "local",
+        4
+      ])
+
+      assert_receive {:zeroconf, ^ref_a, {:service_added, %Instance{name: "Web"}}}
+      assert_receive {:zeroconf, ^ref_b, {:service_added, %Instance{name: "Box"}}}
+
+      assert map_size(:sys.get_state(zc1).backend_state.tracked_items) == 2
+
+      assert :ok = Zeroconf.cancel(zc1, ref_a)
+      assert map_size(:sys.get_state(zc1).backend_state.tracked_items) == 1
+
+      # 2. Terminal failure on remaining browser clears its tracked_items cleanly.
+      FakeDBus.emit_signal(bus1, path_b, s_iface, "Failure", ["browser failed"])
+      assert_receive {:zeroconf, ^ref_b, {:error, %Error{reason: :daemon_error}}}
+      assert_clean_server_state(bus1, zc1, avahi_server1)
+
+      # 3. Terminal failure on a watch_host child clears the host watch's tracked_items cleanly.
+      assert {:ok, h_ref} = Zeroconf.Server.watch_host(zc1, "fail.local", family: :any)
+      [h_path_a, h_path_aaaa] = FakeDBus.active_objects(bus1) |> Map.keys() |> Enum.sort()
+
+      FakeDBus.emit_signal(bus1, h_path_a, r_iface, "ItemNew", [
+        2,
+        0,
+        "fail.local",
+        1,
+        1,
+        [10, 0, 0, 1],
+        4
+      ])
+
+      assert_receive {:zeroconf, ^h_ref, {:address_added, {10, 0, 0, 1}, 2}}
+      assert map_size(:sys.get_state(zc1).backend_state.tracked_items) == 1
+
+      FakeDBus.emit_signal(bus1, h_path_aaaa, r_iface, "Failure", ["aaaa failed"])
+      assert_receive {:zeroconf, ^h_ref, {:error, %Error{reason: :daemon_error}}}
+      assert_clean_server_state(bus1, zc1, avahi_server1)
+
+      # 4. Fatal disconnect and server EXIT both clear tracked_items.
+      {:ok, bus2} = FakeDBus.start_link()
+
+      {:ok, bs0} =
+        Zeroconf.Avahi.init(dbus: FakeDBus, dbus_opts: [bus: bus2], watch_daemon: false)
+
+      inst = %Instance{name: "Web", type: "_http._tcp", domain: "local", interface_index: 2}
+
+      bs_tracked = %{
+        bs0
+        | active_handles: %{1 => :service_browser},
+          tracked_items: %{1 => %{inst => MapSet.new([0, 1])}}
+      }
+
+      assert {:stop, {:disconnected, :lost},
+              [{:terminal_event, 1, {:error, %Error{reason: :disconnected}}}],
+              %Zeroconf.Avahi{active_handles: %{}, tracked_items: %{}}} =
+               Zeroconf.Avahi.handle_info({:avahi_disconnected, :lost}, bs_tracked)
+
+      server_pid = bs0.server
+
+      assert {:stop, {:disconnected, :crash},
+              [{:terminal_event, 1, {:error, %Error{reason: :disconnected}}}],
+              %Zeroconf.Avahi{active_handles: %{}, tracked_items: %{}}} =
+               Zeroconf.Avahi.handle_info({:EXIT, server_pid, :crash}, bs_tracked)
+
+      :ok = Zeroconf.Avahi.terminate(:normal, bs0)
+    end
+  end
+
   defp allocate_record_browser(st) do
     id = st.next_obj_id
     path = "/Client0/RecordBrowser#{id}"
@@ -3030,6 +3545,7 @@ defmodule Zeroconf.AvahiTest do
     assert zc_state.pending == %{}
     assert zc_state.backend_state.active_handles == %{}
     assert zc_state.backend_state.host_children == %{}
+    assert zc_state.backend_state.tracked_items == %{}
     assert zc_state.backend_state.pending == %{}
     assert zc_state.backend_state.pending_child_tokens == %{}
     assert zc_state.backend_state.pending_host_handles == %{}

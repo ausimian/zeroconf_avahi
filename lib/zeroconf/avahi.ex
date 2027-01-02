@@ -62,6 +62,20 @@ defmodule Zeroconf.Avahi do
       single handle, emitting `:all_for_now` only once both browsers have
       reported `AllForNow`, retiring both on terminal failure, and freeing both
       on cancellation, timeout, or owner exit.
+
+  ## Dual-Stack Event Coalescing
+
+  On dual-stack interfaces, `avahi-daemon` emits separate `ItemNew` and
+  `ItemRemove` signals for IPv4 (`AVAHI_PROTO_INET`) and IPv6
+  (`AVAHI_PROTO_INET6`) on the same interface. All browser handles
+  (`browse_services/3`, `browse_service_types/2`, `browse_domains/2`,
+  `watch_record/4`, and `watch_host/3`) track contributing protocols per handle
+  and public item identity (preserving distinct `interface_index` values):
+
+    * `*_added` is emitted only when an item transitions from no contributing
+      protocols to at least one.
+    * `*_removed` is emitted only when the last contributing protocol for that
+      item is removed.
   """
 
   @behaviour Zeroconf.Backend
@@ -136,11 +150,21 @@ defmodule Zeroconf.Avahi do
           timer_ref: reference() | nil
         }
 
+  @type tracked_item_key ::
+          Instance.t()
+          | {String.t(), String.t(), non_neg_integer()}
+          | {String.t(), non_neg_integer()}
+          | Record.t()
+          | {:inet.ip_address(), non_neg_integer()}
+
+  @type tracked_items :: %{optional(tracked_item_key()) => MapSet.t(Flags.avahi_protocol())}
+
   @type state :: %__MODULE__{
           server: pid(),
           call_timeout: timeout(),
           active_handles: %{optional(Server.handle_id()) => handle_kind()},
           host_children: %{optional(Server.handle_id()) => Server.handle_id()},
+          tracked_items: %{optional(Server.handle_id()) => tracked_items()},
           pending: %{optional(pending_token()) => pending_entry()},
           pending_child_tokens: %{optional(pending_token()) => pending_token()},
           pending_host_handles: %{optional(Server.handle_id()) => pending_token()}
@@ -151,6 +175,7 @@ defmodule Zeroconf.Avahi do
     call_timeout: @default_call_timeout,
     active_handles: %{},
     host_children: %{},
+    tracked_items: %{},
     pending: %{},
     pending_child_tokens: %{},
     pending_host_handles: %{}
@@ -853,6 +878,7 @@ defmodule Zeroconf.Avahi do
       state
       | active_handles: %{},
         host_children: %{},
+        tracked_items: %{},
         pending: %{},
         pending_child_tokens: %{},
         pending_host_handles: %{}
@@ -970,11 +996,11 @@ defmodule Zeroconf.Avahi do
   end
 
   defp translate_host_watch_event(state, public_handle_id, child_id, group, {:item_new, item}) do
-    emit_host_address_event(state, public_handle_id, child_id, group, :address_added, item)
+    emit_host_address_event(state, public_handle_id, child_id, group, :item_new, item)
   end
 
   defp translate_host_watch_event(state, public_handle_id, child_id, group, {:item_remove, item}) do
-    emit_host_address_event(state, public_handle_id, child_id, group, :address_removed, item)
+    emit_host_address_event(state, public_handle_id, child_id, group, :item_remove, item)
   end
 
   defp translate_host_watch_event(state, public_handle_id, child_id, group, :all_for_now) do
@@ -997,13 +1023,33 @@ defmodule Zeroconf.Avahi do
     {:ok, [], state}
   end
 
-  defp emit_host_address_event(state, public_handle_id, child_id, group, tag, item) do
+  defp emit_host_address_event(state, public_handle_id, child_id, group, direction, item) do
     rr_type = Map.fetch!(group.children, child_id)
 
     case decode_host_address(rr_type, item) do
       {:ok, ip} ->
-        event = {tag, ip, Flags.index_from_interface(item.interface)}
-        {:ok, [{:event, public_handle_id, event}], state}
+        if_idx = Flags.index_from_interface(item.interface)
+        key = {ip, if_idx}
+
+        case direction do
+          :item_new ->
+            track_item_new(
+              state,
+              public_handle_id,
+              key,
+              item.protocol,
+              {:address_added, ip, if_idx}
+            )
+
+          :item_remove ->
+            track_item_remove(
+              state,
+              public_handle_id,
+              key,
+              item.protocol,
+              {:address_removed, ip, if_idx}
+            )
+        end
 
       :error ->
         {:ok, [], state}
@@ -1016,62 +1062,77 @@ defmodule Zeroconf.Avahi do
   end
 
   defp translate_handle_event(state, handle_id, :service_browser, {:item_new, item}) do
-    instance = %Instance{
-      name: item.name,
-      type: item.type,
-      domain: item.domain,
-      interface_index: Flags.index_from_interface(item.interface)
-    }
-
-    {:ok, [{:event, handle_id, {:service_added, instance}}], state}
+    instance = build_instance(item)
+    track_item_new(state, handle_id, instance, item.protocol, {:service_added, instance})
   end
 
   defp translate_handle_event(state, handle_id, :service_browser, {:item_remove, item}) do
-    instance = %Instance{
-      name: item.name,
-      type: item.type,
-      domain: item.domain,
-      interface_index: Flags.index_from_interface(item.interface)
-    }
-
-    {:ok, [{:event, handle_id, {:service_removed, instance}}], state}
+    instance = build_instance(item)
+    track_item_remove(state, handle_id, instance, item.protocol, {:service_removed, instance})
   end
 
   defp translate_handle_event(state, handle_id, :service_type_browser, {:item_new, item}) do
-    event =
-      {:service_type_added, item.type, item.domain, Flags.index_from_interface(item.interface)}
+    if_idx = Flags.index_from_interface(item.interface)
+    key = {item.type, item.domain, if_idx}
 
-    {:ok, [{:event, handle_id, event}], state}
+    track_item_new(
+      state,
+      handle_id,
+      key,
+      item.protocol,
+      {:service_type_added, item.type, item.domain, if_idx}
+    )
   end
 
   defp translate_handle_event(state, handle_id, :service_type_browser, {:item_remove, item}) do
-    event =
-      {:service_type_removed, item.type, item.domain, Flags.index_from_interface(item.interface)}
+    if_idx = Flags.index_from_interface(item.interface)
+    key = {item.type, item.domain, if_idx}
 
-    {:ok, [{:event, handle_id, event}], state}
+    track_item_remove(
+      state,
+      handle_id,
+      key,
+      item.protocol,
+      {:service_type_removed, item.type, item.domain, if_idx}
+    )
   end
 
   defp translate_handle_event(state, handle_id, :domain_browser, {:item_new, item}) do
-    event = {:domain_added, item.domain, Flags.index_from_interface(item.interface)}
-    {:ok, [{:event, handle_id, event}], state}
+    if_idx = Flags.index_from_interface(item.interface)
+    key = {item.domain, if_idx}
+    track_item_new(state, handle_id, key, item.protocol, {:domain_added, item.domain, if_idx})
   end
 
   defp translate_handle_event(state, handle_id, :domain_browser, {:item_remove, item}) do
-    event = {:domain_removed, item.domain, Flags.index_from_interface(item.interface)}
-    {:ok, [{:event, handle_id, event}], state}
+    if_idx = Flags.index_from_interface(item.interface)
+    key = {item.domain, if_idx}
+
+    track_item_remove(
+      state,
+      handle_id,
+      key,
+      item.protocol,
+      {:domain_removed, item.domain, if_idx}
+    )
   end
 
   defp translate_handle_event(state, handle_id, :record_browser, {:item_new, item}) do
     case build_record(item) do
-      {:ok, record} -> {:ok, [{:event, handle_id, {:record_added, record}}], state}
-      :error -> {:ok, [], state}
+      {:ok, record} ->
+        track_item_new(state, handle_id, record, item.protocol, {:record_added, record})
+
+      :error ->
+        {:ok, [], state}
     end
   end
 
   defp translate_handle_event(state, handle_id, :record_browser, {:item_remove, item}) do
     case build_record(item) do
-      {:ok, record} -> {:ok, [{:event, handle_id, {:record_removed, record}}], state}
-      :error -> {:ok, [], state}
+      {:ok, record} ->
+        track_item_remove(state, handle_id, record, item.protocol, {:record_removed, record})
+
+      :error ->
+        {:ok, [], state}
     end
   end
 
@@ -1190,19 +1251,72 @@ defmodule Zeroconf.Avahi do
   defp remaining_ms(:infinity), do: :infinity
   defp remaining_ms(deadline) when is_integer(deadline), do: max(deadline - now_ms(), 0)
 
+  defp track_item_new(state, handle_id, key, protocol, event) do
+    handle_items = Map.get(state.tracked_items, handle_id, %{})
+
+    case Map.fetch(handle_items, key) do
+      :error ->
+        next_handle_items = Map.put(handle_items, key, MapSet.new([protocol]))
+
+        {:ok, [{:event, handle_id, event}],
+         put_tracked_items(state, handle_id, next_handle_items)}
+
+      {:ok, protocols} ->
+        if MapSet.member?(protocols, protocol) do
+          {:ok, [], state}
+        else
+          next_handle_items = Map.put(handle_items, key, MapSet.put(protocols, protocol))
+          {:ok, [], put_tracked_items(state, handle_id, next_handle_items)}
+        end
+    end
+  end
+
+  defp track_item_remove(state, handle_id, key, protocol, event) do
+    with {:ok, handle_items} <- Map.fetch(state.tracked_items, handle_id),
+         {:ok, protocols} <- Map.fetch(handle_items, key),
+         true <- MapSet.member?(protocols, protocol) do
+      remaining = MapSet.delete(protocols, protocol)
+
+      if MapSet.size(remaining) == 0 do
+        next_handle_items = Map.delete(handle_items, key)
+
+        {:ok, [{:event, handle_id, event}],
+         put_tracked_items(state, handle_id, next_handle_items)}
+      else
+        next_handle_items = Map.put(handle_items, key, remaining)
+        {:ok, [], put_tracked_items(state, handle_id, next_handle_items)}
+      end
+    else
+      _ -> {:ok, [], state}
+    end
+  end
+
+  defp put_tracked_items(state, handle_id, handle_items) when map_size(handle_items) == 0 do
+    %{state | tracked_items: Map.delete(state.tracked_items, handle_id)}
+  end
+
+  defp put_tracked_items(state, handle_id, handle_items) do
+    %{state | tracked_items: Map.put(state.tracked_items, handle_id, handle_items)}
+  end
+
   defp put_handle(state, handle_id, kind) do
     %{state | active_handles: Map.put(state.active_handles, handle_id, kind)}
   end
 
   defp delete_handle(state, handle_id) do
-    %{state | active_handles: Map.delete(state.active_handles, handle_id)}
+    %{
+      state
+      | active_handles: Map.delete(state.active_handles, handle_id),
+        tracked_items: Map.delete(state.tracked_items, handle_id)
+    }
   end
 
   defp delete_host_watch(state, public_handle_id, children) do
     %{
       state
       | active_handles: Map.delete(state.active_handles, public_handle_id),
-        host_children: Map.drop(state.host_children, Map.keys(children))
+        host_children: Map.drop(state.host_children, Map.keys(children)),
+        tracked_items: Map.delete(state.tracked_items, public_handle_id)
     }
   end
 
@@ -1213,6 +1327,15 @@ defmodule Zeroconf.Avahi do
     |> Map.keys()
     |> Enum.sort()
     |> Enum.map(&{:terminal_event, &1, {:error, err}})
+  end
+
+  defp build_instance(item) do
+    %Instance{
+      name: item.name,
+      type: item.type,
+      domain: item.domain,
+      interface_index: Flags.index_from_interface(item.interface)
+    }
   end
 
   defp build_record(item) do
