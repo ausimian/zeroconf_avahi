@@ -22,6 +22,8 @@ defmodule Zeroconf.Avahi.Contract.FakeFixture do
       stall_registration: true,
       stall_resolve_address: true,
       supports_stalled_lookup: true,
+      supports_stalled_registration_late_reply: true,
+      tracks_server_abandoned_pending: false,
       dual_stack_coalescing: true,
       async_update_record_errors: false,
       observed_record_ttl: nil,
@@ -85,6 +87,9 @@ defmodule Zeroconf.Avahi.Contract.FakeFixture do
       pending_ops: pending_ops
     }
   end
+
+  @impl Zeroconf.Contract.Fixture
+  def baseline_monitor_pids(_zc), do: []
 
   @impl Zeroconf.Contract.Fixture
   def capture_handle(%{zc: zc}, ref) when is_reference(ref) do
@@ -176,6 +181,22 @@ defmodule Zeroconf.Avahi.Contract.FakeFixture do
     end)
 
     :ok
+  end
+
+  @impl Zeroconf.Contract.Fixture
+  def script_stalled_register_service(%{scripts: scripts}, name, notify_pid) do
+    put_script(scripts, {:stall_register_service, name}, notify_pid)
+  end
+
+  @impl Zeroconf.Contract.Fixture
+  def release_stalled_registration(%{bus: bus}, {:avahi_reg_stall, path}) do
+    FakeDBus.emit_signal(
+      bus,
+      path,
+      Messages.entry_group_interface(),
+      "StateChanged",
+      [Flags.entry_group_established(), ""]
+    )
   end
 
   @impl Zeroconf.Contract.Fixture
@@ -290,6 +311,7 @@ defmodule Zeroconf.Avahi.Contract.FakeFixture do
   defp install_scripts(bus, scripts) do
     FakeDBus.set_script(bus, "AddService", {:callback, &handle_add_service(scripts, &1, &2)})
     FakeDBus.set_script(bus, "AddRecord", {:callback, &handle_add_record(scripts, &1, &2)})
+    FakeDBus.set_script(bus, "Commit", {:callback, &handle_commit(scripts, &1, &2)})
 
     FakeDBus.set_script(
       bus,
@@ -304,7 +326,22 @@ defmodule Zeroconf.Avahi.Contract.FakeFixture do
     )
   end
 
-  defp handle_add_service(scripts, %{args: [_if, _proto, _flags, name | _rest]}, state) do
+  defp handle_add_service(
+         scripts,
+         %{path: path, args: [_if, _proto, _flags, name | _rest]},
+         state
+       ) do
+    case pop_script(scripts, {:stall_register_service, name}) do
+      {:ok, notify_pid} ->
+        put_script(scripts, {:stall_commit_path, path}, notify_pid)
+        {{:ok, []}, state}
+
+      :default ->
+        check_service_collision(scripts, name, state)
+    end
+  end
+
+  defp check_service_collision(scripts, name, state) do
     case pop_script(scripts, {:service_collision, name}) do
       {:ok, true} ->
         {{:error, {:dbus_error, {Messages.collision_error(), "collision"}}}, state}
@@ -312,6 +349,32 @@ defmodule Zeroconf.Avahi.Contract.FakeFixture do
       :default ->
         {{:ok, []}, state}
     end
+  end
+
+  defp handle_commit(scripts, %{path: path}, state) do
+    case pop_script(scripts, {:stall_commit_path, path}) do
+      {:ok, notify_pid} ->
+        send(notify_pid, {:stalled_registration, {:avahi_reg_stall, path}})
+        {{:ok, []}, state}
+
+      :default ->
+        if state.auto_establish? do
+          deliver_state_changed(state, path, Flags.entry_group_established(), "")
+        end
+
+        {{:ok, []}, state}
+    end
+  end
+
+  defp deliver_state_changed(state, path, state_code, msg) do
+    interface = Messages.entry_group_interface()
+    signal = %{path: path, interface: interface, member: "StateChanged", body: [state_code, msg]}
+
+    Enum.each(state.matches, fn {ref, %{conn_id: conn_id, owner: owner, rule: rule}} ->
+      if Map.get(rule, :path) in [nil, path] and Map.get(rule, :interface) in [nil, interface] do
+        send(owner, {:fake_dbus_signal, conn_id, ref, signal})
+      end
+    end)
   end
 
   defp handle_add_record(scripts, %{path: path, args: [_if, _proto, flags, name | _rest]}, state) do

@@ -21,6 +21,8 @@ defmodule Zeroconf.Avahi.Contract.LiveFixture do
       exact_txt_order: true,
       observed_record_ttl: nil,
       strip_avahi_cookie_txt: true,
+      check_avahi_dual_stack_env: true,
+      strict_local_host_reverse_match: true,
       supports_multicast_ptr_registration: false
     }
   end
@@ -51,4 +53,7 @@ defmodule Zeroconf.Avahi.Contract.LiveFixture do
     %{handles: server_handles} = :sys.get_state(avahi_server)
     max(map_size(active_handles), map_size(server_handles))
   end
+
+  @impl Zeroconf.Contract.LiveFixture
+  def baseline_monitor_pids(_zc), do: []
 end
