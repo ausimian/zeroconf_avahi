@@ -4654,7 +4654,7 @@ defmodule Zeroconf.AvahiTest do
       caller = self()
 
       assert [{:service_added, %Instance{name: "Quick"}}] =
-               Zeroconf.browse_services(zc, "_http._tcp", timeout: 80)
+               Zeroconf.browse_services(zc, "_http._tcp", timeout: 5_000)
                |> Stream.each(fn _event ->
                  [{_ref, %{owner: relay}}] = Map.to_list(:sys.get_state(zc).registry.refs)
                  send(caller, {:halt_relay, relay, Process.monitor(relay)})
@@ -4679,37 +4679,55 @@ defmodule Zeroconf.AvahiTest do
       FakeDBus.emit_signal(bus, err_path, s_iface, "Failure", ["browse failed"])
 
       assert_receive {^err_ref, {:error, %Error{reason: :daemon_error, detail: "browse failed"}}}
-      assert Process.read_timer(err_timer) == false
       assert :sys.get_state(zc).handle_meta == %{}
+      assert Process.read_timer(err_timer) == false
       assert {:error, :not_found} = Zeroconf.cancel(zc, err_ref)
       assert_clean_server_state(bus, zc, avahi_server)
       refute_receive {^err_ref, :timeout}, 130
 
       # 5. Terminal Avahi Failure on a bounded stream raises immediately, terminates
-      #    the relay, and leaves no stray :timeout.
-      fail_task =
-        Task.async(fn ->
-          try do
-            Zeroconf.browse_services(zc, "_http._tcp", timeout: 200) |> Enum.to_list()
-            :unexpected_ok
-          rescue
-            e in Error -> {:raised, e}
+      #    the relay before the deadline while the enumerator stays alive, and leaves
+      #    no stray events in the enumerator's mailbox.
+      fail_enum =
+        spawn(fn ->
+          result =
+            try do
+              Zeroconf.browse_services(zc, "_http._tcp", timeout: 5_000) |> Enum.to_list()
+              :unexpected_ok
+            rescue
+              e in Error -> {:raised, e}
+            end
+
+          send(caller, {:stream_failed, result})
+
+          receive do
+            :release ->
+              {:messages, remaining} = Process.info(self(), :messages)
+              send(caller, {:enum_mailbox, remaining})
           end
         end)
 
+      fail_enum_mon = Process.monitor(fail_enum)
       fail_path = wait_for_started_object(bus, zc, s_iface)
       [{_ref, %{owner: fail_relay}}] = Map.to_list(:sys.get_state(zc).registry.refs)
       fail_relay_mon = Process.monitor(fail_relay)
 
       FakeDBus.emit_signal(bus, fail_path, s_iface, "Failure", ["stream browse failed"])
 
-      assert {:raised, %Error{reason: :daemon_error, detail: "stream browse failed"}} =
-               Task.await(fail_task, 1_000)
+      assert_receive {:stream_failed,
+                      {:raised, %Error{reason: :daemon_error, detail: "stream browse failed"}}},
+                     1_000
 
+      assert Process.alive?(fail_enum)
       assert_receive {:DOWN, ^fail_relay_mon, :process, ^fail_relay, _reason}, 500
       assert_clean_server_state(bus, zc, avahi_server)
       assert :sys.get_state(zc).handle_meta == %{}
-      refute_any_ref_event(220)
+
+      Process.sleep(100)
+      send(fail_enum, :release)
+      assert_receive {:enum_mailbox, []}, 500
+      assert_receive {:DOWN, ^fail_enum_mon, :process, ^fail_enum, :normal}, 500
+      refute_any_ref_event(50)
     end
 
     test "independent refs with different timeouts expire independently without disturbing each other" do
