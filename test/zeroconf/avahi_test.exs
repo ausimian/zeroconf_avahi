@@ -3841,6 +3841,10 @@ defmodule Zeroconf.AvahiTest do
       # 3. Enumerator process killed mid-enumeration cleans up the Avahi browser cleanly.
       parent = self()
 
+      FakeDBus.set_script(bus, {:on_start, Messages.service_browser_interface()}, [
+        {:signals, [{"ItemNew", [2, 0, "Alive", "_http._tcp", "local", 4]}]}
+      ])
+
       enumerator =
         spawn(fn ->
           Enum.each(Zeroconf.browse_services(zc, "_http._tcp"), fn event ->
@@ -3848,7 +3852,8 @@ defmodule Zeroconf.AvahiTest do
           end)
         end)
 
-      wait_until(fn -> map_size(FakeDBus.active_objects(bus)) == 1 end)
+      assert_receive {:enumerator_got, {:service_added, %Instance{name: "Alive"}}}
+      assert map_size(FakeDBus.active_objects(bus)) == 1
 
       Process.exit(enumerator, :kill)
 
@@ -3904,22 +3909,39 @@ defmodule Zeroconf.AvahiTest do
       assert err2.detail == "runtime browser failure"
       assert_clean_server_state(bus2, zc2, avahi_server2)
 
-      # 3. Fatal D-Bus disconnect during enumeration raises %Zeroconf.Error{reason: :disconnected}.
+      # 3. Fatal D-Bus disconnect during active enumeration raises %Zeroconf.Error{reason: :disconnected}.
       Process.flag(:trap_exit, true)
-      {bus3, zc3} = start_zeroconf()
+      parent = self()
+
+      {bus3, zc3} =
+        start_zeroconf(
+          bus_opts: [
+            scripts: %{
+              {:on_start, Messages.service_browser_interface()} => [
+                {:signals, [{"ItemNew", [2, 0, "BeforeDisconnect", "_http._tcp", "local", 4]}]}
+              ]
+            }
+          ]
+        )
+
       mon3 = Process.monitor(zc3)
 
       task =
         Task.async(fn ->
           try do
-            Zeroconf.browse_services(zc3, "_http._tcp") |> Enum.take(1)
+            Enum.each(Zeroconf.browse_services(zc3, "_http._tcp"), fn event ->
+              send(parent, {:disconnect_test_got, event})
+            end)
+
             :unexpected_ok
           rescue
             e in Error -> {:raised, e}
           end
         end)
 
-      wait_until(fn -> map_size(FakeDBus.active_objects(bus3)) == 1 end)
+      assert_receive {:disconnect_test_got, {:service_added, %Instance{name: "BeforeDisconnect"}}}
+      assert map_size(FakeDBus.active_objects(bus3)) == 1
+
       FakeDBus.disconnect(bus3, :connection_lost)
 
       assert {:raised, %Error{reason: :disconnected}} = Task.await(task, 2_000)
