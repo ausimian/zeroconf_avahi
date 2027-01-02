@@ -1624,6 +1624,317 @@ defmodule Zeroconf.AvahiTest do
     end
   end
 
+  describe "terminal backend errors and handle retirement (C11)" do
+    test "late EntryGroup FAILURE and collision retire handles, release owner monitor, skip Free() on cancel, and ignore late events" do
+      {bus, zc} = start_zeroconf()
+      avahi_server = :sys.get_state(zc).backend_state.server
+      owner = self()
+
+      assert {:ok, s_ref, %Service{}} =
+               Zeroconf.register_service(zc,
+                 name: "Web",
+                 type: "_http._tcp",
+                 port: 4000,
+                 auto_rename: false
+               )
+
+      assert {:ok, a_ref} = Zeroconf.register_alias(zc, "alias.local", {192, 168, 1, 50})
+
+      zc_state_before = :sys.get_state(zc)
+      %{backend_ref: s_handle_id} = Map.fetch!(zc_state_before.registry.refs, s_ref)
+      %{backend_ref: a_handle_id} = Map.fetch!(zc_state_before.registry.refs, a_ref)
+      assert Process.info(zc, :monitors) == {:monitors, [{:process, owner}]}
+
+      [s_path, a_path] = FakeDBus.active_objects(bus) |> Map.keys() |> Enum.sort()
+
+      # 1. Late EntryGroup FAILURE retires service handle while keeping alias handle and owner monitor.
+      FakeDBus.emit_signal(
+        bus,
+        s_path,
+        Messages.entry_group_interface(),
+        "StateChanged",
+        [Flags.entry_group_failure(), "daemon error"]
+      )
+
+      assert_receive {:zeroconf, ^s_ref, {:error, %Error{reason: :daemon_error}}}
+      refute_receive {:zeroconf, ^s_ref, _}, 50
+
+      _ = :sys.get_state(avahi_server)
+      zc_mid = :sys.get_state(zc)
+      server_mid = :sys.get_state(avahi_server)
+
+      refute Map.has_key?(zc_mid.registry.refs, s_ref)
+      refute Map.has_key?(zc_mid.backend_state.active_handles, s_handle_id)
+      refute Map.has_key?(server_mid.handles, s_handle_id)
+      refute Map.has_key?(FakeDBus.active_objects(bus), s_path)
+      assert Process.info(zc, :monitors) == {:monitors, [{:process, owner}]}
+
+      free_count_after_failure = count_free_calls(bus)
+      assert {:error, :not_found} = Zeroconf.cancel(zc, s_ref)
+      assert {:error, :not_found} = Zeroconf.update_service_txt(zc, s_ref, [{"v", "2"}])
+      assert count_free_calls(bus) == free_count_after_failure
+
+      # Late signals and late {:avahi_event, ...} for the retired handle are ignored.
+      FakeDBus.emit_signal(
+        bus,
+        s_path,
+        Messages.entry_group_interface(),
+        "StateChanged",
+        [Flags.entry_group_collision(), "late duplicate"]
+      )
+
+      send(zc, {:avahi_event, s_handle_id, {:error, :collision}})
+      _ = :sys.get_state(zc)
+      refute_receive {:zeroconf, ^s_ref, _}, 50
+
+      # 2. Late EntryGroup COLLISION retires the last handle and releases the owner monitor.
+      FakeDBus.emit_signal(
+        bus,
+        a_path,
+        Messages.entry_group_interface(),
+        "StateChanged",
+        [Flags.entry_group_collision(), "late conflict"]
+      )
+
+      assert_receive {:zeroconf, ^a_ref, {:error, %Error{reason: :collision}}}
+      refute_receive {:zeroconf, ^a_ref, _}, 50
+
+      assert_clean_server_state(bus, zc, avahi_server)
+      assert Process.info(zc, :monitors) == {:monitors, []}
+
+      free_count_after_collision = count_free_calls(bus)
+      assert {:error, :not_found} = Zeroconf.cancel(zc, a_ref)
+      assert count_free_calls(bus) == free_count_after_collision
+
+      # Late signals and late backend events for the retired alias handle are ignored.
+      FakeDBus.emit_signal(
+        bus,
+        a_path,
+        Messages.entry_group_interface(),
+        "StateChanged",
+        [Flags.entry_group_failure(), "after retirement"]
+      )
+
+      send(zc, {:avahi_event, a_handle_id, {:error, {:avahi_failure, "late"}}})
+      _ = :sys.get_state(zc)
+      refute_receive {:zeroconf, ^a_ref, _}, 50
+    end
+
+    test "repeated terminal browser and watcher Failure signals under one long-lived owner leak zero handles or monitors" do
+      {bus, zc} = start_zeroconf()
+      avahi_server = :sys.get_state(zc).backend_state.server
+
+      watchers = [
+        fn -> Zeroconf.browse_services(zc, "_http._tcp") end,
+        fn -> Zeroconf.browse_service_types(zc) end,
+        fn -> Zeroconf.browse_domains(zc, type: :browse) end,
+        fn -> Zeroconf.watch_record(zc, "host.local", :txt) end,
+        fn -> Zeroconf.Server.watch_host(zc, "host.local") end
+      ]
+
+      handle_ids =
+        for round <- 1..2, {start_fn, idx} <- Enum.with_index(watchers, 1) do
+          assert {:ok, ref} = start_fn.()
+          %{backend_ref: handle_id} = Map.fetch!(:sys.get_state(zc).registry.refs, ref)
+
+          [{path, %{interface: iface}}] = Map.to_list(FakeDBus.active_objects(bus))
+          detail = "failure-#{round}-#{idx}"
+
+          FakeDBus.emit_signal(bus, path, iface, "Failure", [detail])
+
+          assert_receive {:zeroconf, ^ref,
+                          {:error, %Error{reason: :daemon_error, detail: ^detail}}}
+
+          refute_receive {:zeroconf, ^ref, _}, 20
+
+          free_count = count_free_calls(bus)
+          assert {:error, :not_found} = Zeroconf.cancel(zc, ref)
+          assert count_free_calls(bus) == free_count
+
+          handle_id
+        end
+
+      # Handle IDs are strictly monotonic and never reused within the server instance.
+      assert handle_ids == Enum.sort(handle_ids)
+      assert length(Enum.uniq(handle_ids)) == length(handle_ids)
+
+      assert_clean_server_state(bus, zc, avahi_server)
+      zc_state = :sys.get_state(zc)
+      assert zc_state.registry.owners == %{}
+      assert zc_state.registry.monitors == %{}
+      assert zc_state.registry.backend_refs == %{}
+      assert Process.info(zc, :monitors) == {:monitors, []}
+
+      # The long-lived owner can still open and cancel fresh watchers afterwards.
+      assert {:ok, fresh_ref} = Zeroconf.browse_services(zc, "_ssh._tcp")
+      assert :ok = Zeroconf.cancel(zc, fresh_ref)
+      assert_clean_server_state(bus, zc, avahi_server)
+      assert Process.info(zc, :monitors) == {:monitors, []}
+    end
+
+    test "shared owner with surviving handle and terminally failing handle keeps surviving handle and single owner monitor intact" do
+      {bus, zc} = start_zeroconf()
+      avahi_server = :sys.get_state(zc).backend_state.server
+      owner = self()
+
+      assert {:ok, surviving_ref} = Zeroconf.browse_services(zc, "_http._tcp")
+      assert {:ok, failing_ref} = Zeroconf.Server.watch_host(zc, "flaky.local")
+
+      _ = :sys.get_state(zc)
+      assert Process.info(zc, :monitors) == {:monitors, [{:process, owner}]}
+
+      objs = FakeDBus.active_objects(bus)
+      surviving_path = path_for(objs, Messages.service_browser_interface())
+      failing_path = path_for(objs, Messages.host_name_resolver_interface())
+
+      FakeDBus.emit_signal(
+        bus,
+        failing_path,
+        Messages.host_name_resolver_interface(),
+        "Failure",
+        ["host resolver failed"]
+      )
+
+      assert_receive {:zeroconf, ^failing_ref,
+                      {:error, %Error{reason: :daemon_error, detail: "host resolver failed"}}}
+
+      free_count = count_free_calls(bus)
+      assert {:error, :not_found} = Zeroconf.cancel(zc, failing_ref)
+      assert count_free_calls(bus) == free_count
+
+      # Surviving handle and the single shared owner monitor remain intact.
+      _ = :sys.get_state(avahi_server)
+      zc_state = :sys.get_state(zc)
+      server_state = :sys.get_state(avahi_server)
+
+      assert Map.keys(zc_state.registry.refs) == [surviving_ref]
+      assert map_size(zc_state.backend_state.active_handles) == 1
+      assert map_size(server_state.handles) == 1
+      assert Process.info(zc, :monitors) == {:monitors, [{:process, owner}]}
+
+      FakeDBus.emit_signal(
+        bus,
+        surviving_path,
+        Messages.service_browser_interface(),
+        "ItemNew",
+        [2, 0, "Printer", "_http._tcp", "local", 4]
+      )
+
+      assert_receive {:zeroconf, ^surviving_ref,
+                      {:service_added, %Instance{name: "Printer", type: "_http._tcp"}}}
+
+      assert :ok = Zeroconf.cancel(zc, surviving_ref)
+      assert_clean_server_state(bus, zc, avahi_server)
+      assert Process.info(zc, :monitors) == {:monitors, []}
+    end
+
+    @tag :capture_log
+    test "fatal D-Bus and Avahi.Server disconnects emit terminal events for all active handles and release owner monitors" do
+      # 1. Backend callback contract: both {:avahi_disconnected, _} and {:EXIT, server, _}
+      #    emit {:terminal_event, handle_id, {:error, %Error{reason: :disconnected}}} and clear handles.
+      {:ok, bus0} = FakeDBus.start_link()
+
+      {:ok, bs0} =
+        Zeroconf.Avahi.init(dbus: FakeDBus, dbus_opts: [bus: bus0], watch_daemon: false)
+
+      bs_with_handles = %{bs0 | active_handles: %{1 => :service, 2 => :service_browser}}
+
+      assert {:stop, {:disconnected, :connection_lost},
+              [
+                {:terminal_event, 1,
+                 {:error, %Error{reason: :disconnected, detail: :connection_lost}}},
+                {:terminal_event, 2,
+                 {:error, %Error{reason: :disconnected, detail: :connection_lost}}}
+              ], %Zeroconf.Avahi{active_handles: %{}, pending: %{}}} =
+               Zeroconf.Avahi.handle_info(
+                 {:avahi_disconnected, :connection_lost},
+                 bs_with_handles
+               )
+
+      server_pid = bs0.server
+
+      assert {:stop, {:disconnected, :server_crash},
+              [
+                {:terminal_event, 1,
+                 {:error, %Error{reason: :disconnected, detail: :server_crash}}},
+                {:terminal_event, 2,
+                 {:error, %Error{reason: :disconnected, detail: :server_crash}}}
+              ], %Zeroconf.Avahi{active_handles: %{}, pending: %{}}} =
+               Zeroconf.Avahi.handle_info({:EXIT, server_pid, :server_crash}, bs_with_handles)
+
+      :ok = Zeroconf.Avahi.terminate(:normal, bs0)
+
+      # 2. Direct {:avahi_event, handle_id, {:error, :disconnected}} retires handle & owner monitor.
+      {_bus1, zc1} = start_zeroconf()
+      assert {:ok, single_ref} = Zeroconf.browse_services(zc1, "_http._tcp")
+      %{backend_ref: single_id} = Map.fetch!(:sys.get_state(zc1).registry.refs, single_ref)
+      assert Process.info(zc1, :monitors) == {:monitors, [{:process, self()}]}
+
+      send(zc1, {:avahi_event, single_id, {:error, :disconnected}})
+      assert_receive {:zeroconf, ^single_ref, {:error, %Error{reason: :disconnected}}}
+
+      zc1_state = :sys.get_state(zc1)
+      assert zc1_state.registry.refs == %{}
+      assert zc1_state.backend_state.active_handles == %{}
+      assert Process.info(zc1, :monitors) == {:monitors, []}
+      assert {:error, :not_found} = Zeroconf.cancel(zc1, single_ref)
+      GenServer.stop(zc1)
+
+      # 3. End-to-end fatal D-Bus disconnect retires all handles across owners and stops cleanly.
+      Process.flag(:trap_exit, true)
+      {bus2, zc2} = start_zeroconf()
+      mon2 = Process.monitor(zc2)
+      parent = self()
+
+      other_owner =
+        spawn(fn ->
+          {:ok, ref} = Zeroconf.browse_services(zc2, "_ssh._tcp")
+          send(parent, {:other_started, ref})
+
+          receive do
+            {:zeroconf, ^ref, event} -> send(parent, {:other_event, ref, event})
+          end
+        end)
+
+      assert_receive {:other_started, other_ref}
+
+      assert {:ok, svc_ref, %Service{}} =
+               Zeroconf.register_service(zc2, name: "DropSvc", type: "_http._tcp", port: 4000)
+
+      assert {:ok, browse_ref} = Zeroconf.browse_services(zc2, "_http._tcp")
+
+      FakeDBus.disconnect(bus2, :connection_lost)
+
+      assert_receive {:zeroconf, ^svc_ref, {:error, %Error{reason: :disconnected}}}
+      assert_receive {:zeroconf, ^browse_ref, {:error, %Error{reason: :disconnected}}}
+      assert_receive {:other_event, ^other_ref, {:error, %Error{reason: :disconnected}}}
+      assert_receive {:DOWN, ^mon2, :process, ^zc2, {:disconnected, :connection_lost}}
+      refute_receive {:zeroconf, _, _}, 50
+      Process.exit(other_owner, :kill)
+
+      # 4. End-to-end Avahi.Server crash ({:EXIT, server, :killed}) retires all handles and stops cleanly.
+      {_bus3, zc3} = start_zeroconf()
+      mon3 = Process.monitor(zc3)
+      avahi_server3 = :sys.get_state(zc3).backend_state.server
+
+      assert {:ok, ref3a} = Zeroconf.browse_services(zc3, "_http._tcp")
+      assert {:ok, ref3b} = Zeroconf.Server.watch_host(zc3, "crash.local")
+
+      Process.exit(avahi_server3, :kill)
+
+      assert_receive {:zeroconf, ^ref3a, {:error, %Error{reason: :disconnected}}}
+      assert_receive {:zeroconf, ^ref3b, {:error, %Error{reason: :disconnected}}}
+      assert_receive {:DOWN, ^mon3, :process, ^zc3, {:disconnected, :killed}}
+      refute_receive {:zeroconf, _, _}, 50
+    end
+  end
+
+  defp count_free_calls(bus) do
+    bus
+    |> FakeDBus.trace()
+    |> Enum.count(&match?({:call, %{member: "Free"}}, &1))
+  end
+
   defp assert_clean_server_state(bus, zc, avahi_server) do
     # Synchronize both processes so any in-flight casts or cleanup complete.
     _ = :sys.get_state(avahi_server)
