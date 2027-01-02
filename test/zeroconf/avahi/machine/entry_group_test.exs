@@ -203,6 +203,59 @@ defmodule Zeroconf.Avahi.Machine.EntryGroupTest do
         EntryGroup.step(g4, {:state_changed, :established, ""})
 
       assert g5.phase == :established
+      assert g5.retries == 0
+    end
+
+    test "late post-establishment collision resets retries on establish and preserves updated TXT" do
+      {g1, _} =
+        EntryGroup.step(
+          EntryGroup.new(@path, auto_rename: true, max_retries: 1),
+          {:register, {:service, @service_spec}}
+        )
+
+      # Initial collision uses 1 retry and establishes as "My App #2" (resets retries to 0)
+      {g2, _} = EntryGroup.step(g1, {:state_changed, :collision, ""})
+      {g3, _} = EntryGroup.step(g2, :reset_ok)
+      {g4, _} = EntryGroup.step(g3, {:alternative_name, "My App #2"})
+      {g5, _} = EntryGroup.step(g4, {:state_changed, :established, ""})
+      assert g5.phase == :established
+      assert g5.retries == 0
+
+      # In-place TXT update while established
+      {g6, [{:dbus_call, %{member: "UpdateServiceTxt", args: txt_args}}]} =
+        EntryGroup.step(g5, {:update_txt, [{"version", "2"}]})
+
+      assert Enum.at(txt_args, 3) == "My App #2"
+
+      # Late collision still gets its full max_retries budget and re-adds with updated TXT
+      {g7, [{:dbus_call, %{member: "Reset"}}]} =
+        EntryGroup.step(g6, {:state_changed, :collision, "late conflict"})
+
+      assert g7.phase == :resetting
+      assert g7.retries == 1
+
+      {g8, [{:dbus_call, %{member: "GetAlternativeServiceName", args: ["My App #2"]}}]} =
+        EntryGroup.step(g7, :reset_ok)
+
+      {g9,
+       [
+         {:dbus_call, %{member: "AddService", args: add_args}},
+         {:dbus_call, %{member: "AddServiceSubtype", args: sub1_args}},
+         {:dbus_call, %{member: "AddServiceSubtype", args: sub2_args}},
+         {:dbus_call, %{member: "Commit"}}
+       ]} = EntryGroup.step(g8, {:alternative_name, "My App #3"})
+
+      assert Enum.at(add_args, 3) == "My App #3"
+      assert Enum.at(add_args, 8) == [~c"version=2"]
+      assert Enum.at(sub1_args, 3) == "My App #3"
+      assert Enum.at(sub2_args, 3) == "My App #3"
+
+      {g10,
+       [{:notify, {:established, {:service, %{name: "My App #3", txt: [{"version", "2"}]}}}}]} =
+        EntryGroup.step(g9, {:state_changed, :established, ""})
+
+      assert g10.phase == :established
+      assert g10.retries == 0
     end
 
     test "auto_rename: true terminates cleanly when max_retries is exhausted" do

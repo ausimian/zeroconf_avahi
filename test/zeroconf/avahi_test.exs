@@ -614,6 +614,315 @@ defmodule Zeroconf.AvahiTest do
     end
   end
 
+  describe "late service rename notifications (C13)" do
+    test "initial collision with auto_rename: false returns :collision and leaks no EntryGroup" do
+      {bus, zc} = start_zeroconf()
+      avahi_server = :sys.get_state(zc).backend_state.server
+
+      FakeDBus.set_script(bus, "AddService", [
+        {:reply, {:error, {:dbus_error, {Messages.collision_error(), "local collision"}}}}
+      ])
+
+      assert {:error, :collision} =
+               Zeroconf.register_service(zc,
+                 name: "R",
+                 type: "_http._tcp",
+                 port: 4000,
+                 auto_rename: false
+               )
+
+      assert_clean_server_state(bus, zc, avahi_server)
+    end
+
+    test "initial collision with auto_rename: true returns renamed service without spurious :service_renamed" do
+      {bus, zc} = start_zeroconf()
+      avahi_server = :sys.get_state(zc).backend_state.server
+
+      FakeDBus.set_script(bus, "AddService", [
+        {:reply, {:error, {:dbus_error, {Messages.collision_error(), "local collision"}}}}
+      ])
+
+      assert {:ok, ref, %Service{name: "R #2", type: "_http._tcp", port: 4000}} =
+               Zeroconf.register_service(zc,
+                 name: "R",
+                 type: "_http._tcp",
+                 port: 4000,
+                 auto_rename: true
+               )
+
+      refute_receive {^ref, {:service_renamed, _}}, 50
+      assert :ok = Zeroconf.cancel(zc, ref)
+      assert_clean_server_state(bus, zc, avahi_server)
+    end
+
+    test "late collision with auto_rename: true emits :service_renamed, preserves TXT, keeps ref active across TXT updates and repeated renames, and cancels cleanly" do
+      {bus, zc} = start_zeroconf()
+      avahi_server = :sys.get_state(zc).backend_state.server
+
+      assert {:ok, ref,
+              %Service{
+                name: "R",
+                type: "_http._tcp",
+                domain: "local",
+                host: "box.local",
+                port: 4000,
+                txt: [{"v", "1"}],
+                subtypes: ["_admin"],
+                interface_index: 2
+              }} =
+               Zeroconf.register_service(zc,
+                 name: "R",
+                 type: "_http._tcp",
+                 domain: "local",
+                 host: "box.local",
+                 port: 4000,
+                 txt: [{"v", "1"}],
+                 subtypes: ["_admin"],
+                 interface_index: 2,
+                 auto_rename: true
+               )
+
+      eg_path = path_for(FakeDBus.active_objects(bus), Messages.entry_group_interface())
+
+      # Valid TXT update updates stored snapshot
+      assert :ok = Zeroconf.update_service_txt(zc, ref, [{"v", "2"}, "tls"])
+
+      # Failed TXT update must NOT contaminate TXT reported on a subsequent late rename
+      FakeDBus.set_script(bus, "UpdateServiceTxt", [
+        {:reply, {:error, {:dbus_error, {"org.freedesktop.Avahi.Failure", "update rejected"}}}}
+      ])
+
+      assert {:error, %Error{reason: :daemon_error}} =
+               Zeroconf.update_service_txt(zc, ref, [{"v", "rejected"}])
+
+      # First late post-establishment collision -> "R #2" with current valid TXT
+      FakeDBus.emit_signal(
+        bus,
+        eg_path,
+        Messages.entry_group_interface(),
+        "StateChanged",
+        [Flags.entry_group_collision(), "late conflict 1"]
+      )
+
+      assert_receive {^ref,
+                      {:service_renamed,
+                       %Service{
+                         name: "R #2",
+                         type: "_http._tcp",
+                         domain: "local",
+                         host: "box.local",
+                         port: 4000,
+                         txt: [{"v", "2"}, "tls"],
+                         subtypes: ["_admin"],
+                         interface_index: 2
+                       }}}
+
+      # Original ref remains active: update_service_txt uses the NEW name "R #2"
+      assert :ok = Zeroconf.update_service_txt(zc, ref, [{"v", "3"}])
+
+      assert Enum.any?(FakeDBus.trace(bus), fn
+               {:call,
+                %{
+                  member: "UpdateServiceTxt",
+                  args: [2, -1, _, "R #2", "_http._tcp", "local", [~c"v=3"]]
+                }} ->
+                 true
+
+               _ ->
+                 false
+             end)
+
+      # Second late post-establishment collision -> "R #3" with updated TXT
+      FakeDBus.emit_signal(
+        bus,
+        eg_path,
+        Messages.entry_group_interface(),
+        "StateChanged",
+        [Flags.entry_group_collision(), "late conflict 2"]
+      )
+
+      assert_receive {^ref,
+                      {:service_renamed,
+                       %Service{
+                         name: "R #3",
+                         type: "_http._tcp",
+                         domain: "local",
+                         host: "box.local",
+                         port: 4000,
+                         txt: [{"v", "3"}],
+                         subtypes: ["_admin"],
+                         interface_index: 2
+                       }}}
+
+      # Original ref cancels cleanly and frees the EntryGroup
+      assert :ok = Zeroconf.cancel(zc, ref)
+      assert {:error, :not_found} = Zeroconf.cancel(zc, ref)
+      assert_clean_server_state(bus, zc, avahi_server)
+    end
+
+    test "late collision with auto_rename: false emits :collision error, retires ref, and frees EntryGroup" do
+      {bus, zc} = start_zeroconf()
+      avahi_server = :sys.get_state(zc).backend_state.server
+
+      assert {:ok, ref, %Service{name: "R"}} =
+               Zeroconf.register_service(zc,
+                 name: "R",
+                 type: "_http._tcp",
+                 port: 4000,
+                 auto_rename: false
+               )
+
+      eg_path = path_for(FakeDBus.active_objects(bus), Messages.entry_group_interface())
+
+      FakeDBus.emit_signal(
+        bus,
+        eg_path,
+        Messages.entry_group_interface(),
+        "StateChanged",
+        [Flags.entry_group_collision(), "late conflict"]
+      )
+
+      assert_receive {^ref, {:error, %Error{reason: :collision}}}
+      refute_receive {^ref, _}, 50
+
+      assert {:error, :not_found} = Zeroconf.update_service_txt(zc, ref, [{"v", "2"}])
+      assert {:error, :not_found} = Zeroconf.cancel(zc, ref)
+      assert_clean_server_state(bus, zc, avahi_server)
+    end
+
+    test "late collision with auto_rename: true retires handle and frees EntryGroup when GetAlternativeServiceName fails" do
+      {bus, zc} = start_zeroconf()
+      avahi_server = :sys.get_state(zc).backend_state.server
+
+      assert {:ok, ref, %Service{name: "R"}} =
+               Zeroconf.register_service(zc,
+                 name: "R",
+                 type: "_http._tcp",
+                 port: 4000,
+                 auto_rename: true
+               )
+
+      eg_path = path_for(FakeDBus.active_objects(bus), Messages.entry_group_interface())
+
+      FakeDBus.set_script(bus, "GetAlternativeServiceName", [
+        {:reply, {:error, {:dbus_error, {"org.freedesktop.Avahi.Failure", "alt name error"}}}}
+      ])
+
+      FakeDBus.emit_signal(
+        bus,
+        eg_path,
+        Messages.entry_group_interface(),
+        "StateChanged",
+        [Flags.entry_group_collision(), "late conflict"]
+      )
+
+      assert_receive {^ref, {:error, %Error{reason: :daemon_error}}}
+      assert {:error, :not_found} = Zeroconf.update_service_txt(zc, ref, [{"v", "2"}])
+      assert {:error, :not_found} = Zeroconf.cancel(zc, ref)
+      assert_clean_server_state(bus, zc, avahi_server)
+    end
+
+    test "late collision with auto_rename: true retires handle when max_retries is exceeded or EntryGroup fails during re-establishment" do
+      # 1. Max retries exceeded during late recovery
+      {bus1, zc1} =
+        start_zeroconf(bus_opts: [auto_establish?: false], backend_opts: [max_retries: 1])
+
+      avahi_server1 = :sys.get_state(zc1).backend_state.server
+
+      send_eg_state = fn bus_state, path, eg_state, err ->
+        sig = %{
+          path: path,
+          interface: Messages.entry_group_interface(),
+          member: "StateChanged",
+          body: [eg_state, err]
+        }
+
+        Enum.each(bus_state.matches, fn {mref, %{conn_id: cid, owner: owner, rule: rule}} ->
+          if Map.get(rule, :path) == path and
+               Map.get(rule, :interface) == Messages.entry_group_interface() do
+            send(owner, {:fake_dbus_signal, cid, mref, sig})
+          end
+        end)
+      end
+
+      FakeDBus.set_script(bus1, "Commit", [
+        {:callback,
+         fn %{path: path}, st ->
+           send_eg_state.(st, path, Flags.entry_group_established(), "")
+           {{:ok, []}, st}
+         end},
+        {:callback,
+         fn %{path: path}, st ->
+           send_eg_state.(st, path, Flags.entry_group_collision(), "persistent conflict")
+           {{:ok, []}, st}
+         end}
+      ])
+
+      assert {:ok, ref1, %Service{name: "R"}} =
+               Zeroconf.register_service(zc1,
+                 name: "R",
+                 type: "_http._tcp",
+                 port: 4000,
+                 auto_rename: true
+               )
+
+      eg_path1 = path_for(FakeDBus.active_objects(bus1), Messages.entry_group_interface())
+
+      FakeDBus.emit_signal(
+        bus1,
+        eg_path1,
+        Messages.entry_group_interface(),
+        "StateChanged",
+        [Flags.entry_group_collision(), "late conflict"]
+      )
+
+      assert_receive {^ref1, {:error, %Error{reason: :collision}}}
+      assert {:error, :not_found} = Zeroconf.cancel(zc1, ref1)
+      assert_clean_server_state(bus1, zc1, avahi_server1)
+
+      # 2. EntryGroup :failure during late re-establishment
+      {bus2, zc2} = start_zeroconf(bus_opts: [auto_establish?: false])
+      avahi_server2 = :sys.get_state(zc2).backend_state.server
+
+      FakeDBus.set_script(bus2, "Commit", [
+        {:callback,
+         fn %{path: path}, st ->
+           send_eg_state.(st, path, Flags.entry_group_established(), "")
+           {{:ok, []}, st}
+         end},
+        {:callback,
+         fn %{path: path}, st ->
+           send_eg_state.(st, path, Flags.entry_group_failure(), "re-establish failure")
+           {{:ok, []}, st}
+         end}
+      ])
+
+      assert {:ok, ref2, %Service{name: "R"}} =
+               Zeroconf.register_service(zc2,
+                 name: "R",
+                 type: "_http._tcp",
+                 port: 4000,
+                 auto_rename: true
+               )
+
+      eg_path2 = path_for(FakeDBus.active_objects(bus2), Messages.entry_group_interface())
+
+      FakeDBus.emit_signal(
+        bus2,
+        eg_path2,
+        Messages.entry_group_interface(),
+        "StateChanged",
+        [Flags.entry_group_collision(), "late conflict"]
+      )
+
+      assert_receive {^ref2,
+                      {:error, %Error{reason: :daemon_error, detail: "re-establish failure"}}}
+
+      assert {:error, :not_found} = Zeroconf.cancel(zc2, ref2)
+      assert_clean_server_state(bus2, zc2, avahi_server2)
+    end
+  end
+
   describe "non-blocking pending requests (C8)" do
     test "stalled infinite reverse lookup never blocks browse, events, cancel, or owner-death cleanup" do
       {bus, zc} = start_zeroconf()

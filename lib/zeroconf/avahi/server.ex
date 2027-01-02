@@ -1727,7 +1727,7 @@ defmodule Zeroconf.Avahi.Server do
         end
 
       {:ok, entry} ->
-        promote_established(state, entry, handle_id, registration)
+        notify_reestablished(state, entry, handle_id, registration)
 
       :error ->
         state
@@ -1741,6 +1741,14 @@ defmodule Zeroconf.Avahi.Server do
 
     put_entry(cleared, %{entry | waiter: nil, timer_ref: nil, token: nil, deadline: :infinity})
   end
+
+  defp notify_reestablished(state, %{sink: sink}, handle_id, {:service, spec})
+       when sink != nil do
+    Kernel.send(sink, {:avahi_event, handle_id, {:service_renamed, spec}})
+    state
+  end
+
+  defp notify_reestablished(state, _entry, _handle_id, _registration), do: state
 
   defp notify_error(state, handle_id, reason) do
     case Map.fetch(state.handles, handle_id) do

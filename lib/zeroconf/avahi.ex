@@ -160,7 +160,7 @@ defmodule Zeroconf.Avahi do
           | :record_browser
 
   @type handle_kind ::
-          :service
+          {:service, Service.t()}
           | :alias
           | :record
           | watcher_kind()
@@ -331,8 +331,18 @@ defmodule Zeroconf.Avahi do
     case safe_call(fn ->
            Server.update_service_txt(state.server, handle_id, txt, gen_timeout, deadline)
          end) do
-      :ok -> {:ok, state}
+      :ok -> {:ok, update_service_handle_txt(state, handle_id, txt)}
       {:error, reason} -> {:error, to_error(reason), state}
+    end
+  end
+
+  defp update_service_handle_txt(state, handle_id, txt) do
+    case Map.fetch(state.active_handles, handle_id) do
+      {:ok, {:service, %Service{} = service}} ->
+        put_handle(state, handle_id, {:service, %{service | txt: txt}})
+
+      _other ->
+        state
     end
   end
 
@@ -670,19 +680,10 @@ defmodule Zeroconf.Avahi do
          {:register_service, domain},
          {:ok, handle_id, {:service, est}}
        ) do
-    service = %Service{
-      name: est.name,
-      type: est.type,
-      domain: normalize_domain(est.domain, domain),
-      subtypes: est.subtypes,
-      host: empty_to_nil(est.host),
-      port: est.port,
-      txt: est.txt,
-      interface_index: Flags.index_from_interface(est.interface)
-    }
+    service = build_registered_service(est, domain)
 
     {:ok, [{:pending_reply, token, {:service_registered, handle_id, service}}],
-     put_handle(state, handle_id, :service)}
+     put_handle(state, handle_id, {:service, service})}
   end
 
   defp translate_pending_reply(state, token, :register_alias, {:ok, handle_id, {:alias, _est}}) do
@@ -1094,6 +1095,18 @@ defmodule Zeroconf.Avahi do
     {:ok, [{:terminal_event, handle_id, {:error, err}}], delete_handle(state, handle_id)}
   end
 
+  defp translate_handle_event(
+         state,
+         handle_id,
+         {:service, %Service{} = service},
+         {:service_renamed, est}
+       ) do
+    updated = %{build_registered_service(est, service.domain) | addresses: service.addresses}
+
+    {:ok, [{:event, handle_id, {:service_renamed, updated}}],
+     put_handle(state, handle_id, {:service, updated})}
+  end
+
   defp translate_handle_event(state, handle_id, :service_browser, {:item_new, item}) do
     instance = build_instance(item)
     track_item_new(state, handle_id, instance, item.protocol, {:service_added, instance})
@@ -1360,6 +1373,19 @@ defmodule Zeroconf.Avahi do
     |> Map.keys()
     |> Enum.sort()
     |> Enum.map(&{:terminal_event, &1, {:error, err}})
+  end
+
+  defp build_registered_service(est, fallback_domain) do
+    %Service{
+      name: est.name,
+      type: est.type,
+      domain: normalize_domain(est.domain, fallback_domain),
+      subtypes: est.subtypes,
+      host: empty_to_nil(est.host),
+      port: est.port,
+      txt: est.txt,
+      interface_index: Flags.index_from_interface(est.interface)
+    }
   end
 
   defp build_instance(item) do
