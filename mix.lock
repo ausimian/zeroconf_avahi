@@ -19,5 +19,5 @@
   "publisho": {:hex, :publisho, "1.0.2", "c65f597a3ad0bd1487ab63c09167fe258287c9ace687a25a9cbb5e58d237e97b", [:mix], [], "hexpm", "9a48538ea978a4645a4a00e76c220b580dda28174f039184bf053e5fe37171eb"},
   "rebus": {:hex, :rebus, "0.4.0", "dc0005f455fab1f53b834787b9d98145bd6f457f73fda808d2d738272f9f0eb2", [:make, :mix], [{:cc_precompiler, "~> 0.1", [hex: :cc_precompiler, repo: "hexpm", optional: false]}, {:elixir_make, "~> 0.9", [hex: :elixir_make, repo: "hexpm", optional: false]}, {:fine, "~> 0.1", [hex: :fine, repo: "hexpm", optional: false]}, {:typedstruct, "~> 0.5.0", [hex: :typedstruct, repo: "hexpm", optional: false]}], "hexpm", "c954c79ee88e283c0a2d344e2ac41da7ac9b4b818729319e47fe555bb44b9acc"},
   "typedstruct": {:hex, :typedstruct, "0.5.5", "d1c1a1ecb16e6d34b2bb00486393e15f6a54600cec7ddfe423e4de6d80612ec7", [:make, :mix], [], "hexpm", "6845914eedf3ace1300328759964980b0ad58b0f572467e022a3b83e1fe8fea5"},
-  "zeroconf": {:git, "https://github.com/ausimian/zeroconf.git", "84d335031f544ad50ed8d604f37c27e8a9d9d7f1", []},
+  "zeroconf": {:git, "https://github.com/ausimian/zeroconf.git", "4d690d508046b99c0994dac9b0ea76c5fef6fe33", []},
 }

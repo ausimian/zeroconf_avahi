@@ -918,7 +918,7 @@ defmodule Zeroconf.Avahi.IntegrationTest do
     remaining = max(deadline - System.monotonic_time(:millisecond), 0)
 
     receive do
-      {:zeroconf, ^ref, {:service_added, %Instance{name: ^name, type: ^type} = instance}} ->
+      {^ref, {:service_added, %Instance{name: ^name, type: ^type} = instance}} ->
         do_wait_for_service_and_all_for_now(
           ref,
           name,
@@ -928,13 +928,13 @@ defmodule Zeroconf.Avahi.IntegrationTest do
           deadline
         )
 
-      {:zeroconf, ^ref, :all_for_now} ->
+      {^ref, :all_for_now} ->
         do_wait_for_service_and_all_for_now(ref, name, type, found, true, deadline)
 
-      {:zeroconf, ^ref, {:error, %Error{} = err}} ->
+      {^ref, {:error, %Error{} = err}} ->
         flunk("browse_services failed: #{inspect(err)}")
 
-      {:zeroconf, ^ref, _other} ->
+      {^ref, _other} ->
         do_wait_for_service_and_all_for_now(ref, name, type, found, all_for_now?, deadline)
     after
       remaining ->
@@ -954,14 +954,13 @@ defmodule Zeroconf.Avahi.IntegrationTest do
     remaining = max(deadline - System.monotonic_time(:millisecond), 0)
 
     receive do
-      {:zeroconf, ^ref,
-       {:service_added, %Instance{name: ^expected_name, type: ^expected_type} = instance}} ->
+      {^ref, {:service_added, %Instance{name: ^expected_name, type: ^expected_type} = instance}} ->
         instance
 
-      {:zeroconf, ^ref, {:error, %Error{} = err}} ->
+      {^ref, {:error, %Error{} = err}} ->
         flunk("browse_services failed: #{inspect(err)}")
 
-      {:zeroconf, ^ref, _other} ->
+      {^ref, _other} ->
         do_wait_for_service_added(ref, expected_name, expected_type, deadline)
     after
       remaining ->
@@ -980,17 +979,17 @@ defmodule Zeroconf.Avahi.IntegrationTest do
     remaining = max(dl - System.monotonic_time(:millisecond), 0)
 
     receive do
-      {:zeroconf, ^ref, {:service_type_added, ^expected_type, "local", if_idx}}
+      {^ref, {:service_type_added, ^expected_type, "local", if_idx}}
       when is_integer(if_idx) and if_idx >= 0 ->
         do_wait_for_service_type_and_all_for_now(ref, expected_type, true, all_for_now?, dl)
 
-      {:zeroconf, ^ref, :all_for_now} ->
+      {^ref, :all_for_now} ->
         do_wait_for_service_type_and_all_for_now(ref, expected_type, found?, true, dl)
 
-      {:zeroconf, ^ref, {:error, %Error{} = err}} ->
+      {^ref, {:error, %Error{} = err}} ->
         flunk("browse_service_types failed: #{inspect(err)}")
 
-      {:zeroconf, ^ref, _other} ->
+      {^ref, _other} ->
         do_wait_for_service_type_and_all_for_now(ref, expected_type, found?, all_for_now?, dl)
     after
       remaining ->
@@ -1010,15 +1009,15 @@ defmodule Zeroconf.Avahi.IntegrationTest do
     remaining = max(deadline - System.monotonic_time(:millisecond), 0)
 
     receive do
-      {:zeroconf, ^ref,
+      {^ref,
        {:record_added,
         %Record{name: ^expected_name, type: ^expected_type, rdata: ^expected_rdata} = record}} ->
         record
 
-      {:zeroconf, ^ref, {:error, %Error{} = err}} ->
+      {^ref, {:error, %Error{} = err}} ->
         flunk("watch_record failed: #{inspect(err)}")
 
-      {:zeroconf, ^ref, _other} ->
+      {^ref, _other} ->
         do_wait_for_record_added(ref, expected_name, expected_type, expected_rdata, deadline)
     after
       remaining ->
@@ -1057,7 +1056,7 @@ defmodule Zeroconf.Avahi.IntegrationTest do
     remaining = max(deadline - System.monotonic_time(:millisecond), 0)
 
     receive do
-      {:zeroconf, ^ref, {^tag, %Instance{name: ^name, type: ^type} = instance}} ->
+      {^ref, {^tag, %Instance{name: ^name, type: ^type} = instance}} ->
         do_collect_service_until_all_for_now(
           ref,
           tag,
@@ -1068,13 +1067,13 @@ defmodule Zeroconf.Avahi.IntegrationTest do
           deadline
         )
 
-      {:zeroconf, ^ref, :all_for_now} ->
+      {^ref, :all_for_now} ->
         do_collect_service_until_all_for_now(ref, tag, name, type, acc, true, deadline)
 
-      {:zeroconf, ^ref, {:error, %Error{} = err}} ->
+      {^ref, {:error, %Error{} = err}} ->
         flunk("browse_services failed: #{inspect(err)}")
 
-      {:zeroconf, ^ref, _other} ->
+      {^ref, _other} ->
         do_collect_service_until_all_for_now(ref, tag, name, type, acc, all_for_now?, deadline)
     after
       remaining ->
@@ -1117,7 +1116,7 @@ defmodule Zeroconf.Avahi.IntegrationTest do
       remaining = max(deadline - System.monotonic_time(:millisecond), 0)
 
       receive do
-        {:zeroconf, ^ref, {:service_removed, %Instance{name: ^name, type: ^type} = instance}} ->
+        {^ref, {:service_removed, %Instance{name: ^name, type: ^type} = instance}} ->
           do_collect_service_removals(
             ref,
             name,
@@ -1127,10 +1126,10 @@ defmodule Zeroconf.Avahi.IntegrationTest do
             deadline
           )
 
-        {:zeroconf, ^ref, {:error, %Error{} = err}} ->
+        {^ref, {:error, %Error{} = err}} ->
           flunk("browse_services failed during removal: #{inspect(err)}")
 
-        {:zeroconf, ^ref, _other} ->
+        {^ref, _other} ->
           do_collect_service_removals(ref, name, type, expected_interfaces, acc, deadline)
       after
         remaining ->
@@ -1144,13 +1143,13 @@ defmodule Zeroconf.Avahi.IntegrationTest do
 
   defp drain_matching_service_events(ref, tag, name, type, acc, settle_ms) do
     receive do
-      {:zeroconf, ^ref, {^tag, %Instance{name: ^name, type: ^type} = instance}} ->
+      {^ref, {^tag, %Instance{name: ^name, type: ^type} = instance}} ->
         drain_matching_service_events(ref, tag, name, type, acc ++ [instance], settle_ms)
 
-      {:zeroconf, ^ref, {:error, %Error{} = err}} ->
+      {^ref, {:error, %Error{} = err}} ->
         flunk("browse_services failed during settle window: #{inspect(err)}")
 
-      {:zeroconf, ^ref, _other} ->
+      {^ref, _other} ->
         drain_matching_service_events(ref, tag, name, type, acc, settle_ms)
     after
       settle_ms ->
@@ -1162,13 +1161,13 @@ defmodule Zeroconf.Avahi.IntegrationTest do
     remaining = max(deadline - System.monotonic_time(:millisecond), 0)
 
     receive do
-      {:zeroconf, ^ref, :all_for_now} ->
+      {^ref, :all_for_now} ->
         :ok
 
-      {:zeroconf, ^ref, {:error, %Error{} = err}} ->
+      {^ref, {:error, %Error{} = err}} ->
         flunk("browser failed before :all_for_now: #{inspect(err)}")
 
-      {:zeroconf, ^ref, _other} ->
+      {^ref, _other} ->
         do_wait_for_all_for_now(ref, deadline)
     after
       remaining ->
