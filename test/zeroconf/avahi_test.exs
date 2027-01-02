@@ -172,7 +172,8 @@ defmodule Zeroconf.AvahiTest do
                          interface_index: 2
                        }}}
 
-      assert_receive {^s_ref, :all_for_now}
+      refute_receive {^s_ref, :all_for_now}, 30
+      refute_receive {^s_ref, :done}, 10
 
       FakeDBus.emit_signal(
         bus,
@@ -182,7 +183,16 @@ defmodule Zeroconf.AvahiTest do
         [-1, 0, "_ssh._tcp", "local", 4]
       )
 
+      FakeDBus.emit_signal(
+        bus,
+        t_path,
+        Messages.service_type_browser_interface(),
+        "AllForNow",
+        []
+      )
+
       assert_receive {^t_ref, {:service_type_added, "_ssh._tcp", "local", 0}}
+      refute_receive {^t_ref, :all_for_now}, 20
 
       FakeDBus.emit_signal(
         bus,
@@ -192,7 +202,10 @@ defmodule Zeroconf.AvahiTest do
         [3, 0, "example.local", 4]
       )
 
+      FakeDBus.emit_signal(bus, d_path, Messages.domain_browser_interface(), "AllForNow", [])
+
       assert_receive {^d_ref, {:domain_added, "example.local", 3}}
+      refute_receive {^d_ref, :all_for_now}, 20
 
       FakeDBus.emit_signal(
         bus,
@@ -201,6 +214,8 @@ defmodule Zeroconf.AvahiTest do
         "ItemNew",
         [2, 0, "host.local", 1, 16, [3, ?a, ?=, ?1], 4]
       )
+
+      FakeDBus.emit_signal(bus, r_path, Messages.record_browser_interface(), "AllForNow", [])
 
       assert_receive {^r_ref,
                       {:record_added,
@@ -212,6 +227,8 @@ defmodule Zeroconf.AvahiTest do
                          ttl: nil,
                          interface_index: 2
                        }}}
+
+      refute_receive {^r_ref, :all_for_now}, 20
 
       Enum.each([s_ref, t_ref, d_ref, r_ref], &assert(:ok == Zeroconf.cancel(zc, &1)))
       assert FakeDBus.active_objects(bus) == %{}
@@ -3603,16 +3620,17 @@ defmodule Zeroconf.AvahiTest do
 
       FakeDBus.emit_signal(bus, path_b, s_iface, "AllForNow", [])
 
-      events = collect_ref_events([ref_a, ref_b], 6, [])
+      events = collect_ref_events([ref_a, ref_b], 4, [])
 
       assert events == [
                {ref_a, {:service_added, web1}},
                {ref_b, {:service_added, box1}},
-               {ref_a, :all_for_now},
                {ref_b, {:service_added, box2}},
-               {ref_a, {:service_removed, web1}},
-               {ref_b, :all_for_now}
+               {ref_a, {:service_removed, web1}}
              ]
+
+      refute_receive {^ref_a, :all_for_now}, 20
+      refute_receive {^ref_b, :all_for_now}, 20
 
       # Cancel subscription A and verify subscription B stays active and undisturbed.
       assert :ok = Zeroconf.cancel(zc, ref_a)
@@ -3683,9 +3701,8 @@ defmodule Zeroconf.AvahiTest do
 
       assert [
                {:service_added, ^expected_inst},
-               :all_for_now,
                {:service_removed, ^expected_inst}
-             ] = Enum.take(services_stream, 3)
+             ] = Enum.take(services_stream, 2)
 
       assert_clean_server_state(bus, zc, avahi_server)
 
@@ -3693,12 +3710,15 @@ defmodule Zeroconf.AvahiTest do
         {:signals,
          [
            {"ItemNew", [2, 0, "_ssh._tcp", "local", 4]},
-           {"AllForNow", []}
+           {"AllForNow", []},
+           {"ItemRemove", [2, 0, "_ssh._tcp", "local", 4]}
          ]}
       ])
 
-      assert [{:service_type_added, "_ssh._tcp", "local", 2}, :all_for_now] =
-               Enum.take(types_stream, 2)
+      assert [
+               {:service_type_added, "_ssh._tcp", "local", 2},
+               {:service_type_removed, "_ssh._tcp", "local", 2}
+             ] = Enum.take(types_stream, 2)
 
       assert_clean_server_state(bus, zc, avahi_server)
 
@@ -3706,32 +3726,39 @@ defmodule Zeroconf.AvahiTest do
         {:signals,
          [
            {"ItemNew", [3, 0, "example.local", 4]},
-           {"AllForNow", []}
+           {"AllForNow", []},
+           {"ItemRemove", [3, 0, "example.local", 4]}
          ]}
       ])
 
-      assert [{:domain_added, "example.local", 3}, :all_for_now] = Enum.take(domains_stream, 2)
+      assert [
+               {:domain_added, "example.local", 3},
+               {:domain_removed, "example.local", 3}
+             ] = Enum.take(domains_stream, 2)
+
       assert_clean_server_state(bus, zc, avahi_server)
 
       FakeDBus.set_script(bus, {:on_start, Messages.record_browser_interface()}, [
         {:signals,
          [
            {"ItemNew", [2, 0, "host.local", 1, 16, [3, ?a, ?=, ?1], 4]},
-           {"AllForNow", []}
+           {"AllForNow", []},
+           {"ItemRemove", [2, 0, "host.local", 1, 16, [3, ?a, ?=, ?1], 4]}
          ]}
       ])
 
+      expected_record = %Record{
+        name: "host.local",
+        type: :txt,
+        class: :in,
+        rdata: <<3, "a=1">>,
+        ttl: nil,
+        interface_index: 2
+      }
+
       assert [
-               {:record_added,
-                %Record{
-                  name: "host.local",
-                  type: :txt,
-                  class: :in,
-                  rdata: <<3, "a=1">>,
-                  ttl: nil,
-                  interface_index: 2
-                }},
-               :all_for_now
+               {:record_added, ^expected_record},
+               {:record_removed, ^expected_record}
              ] = Enum.take(records_stream, 2)
 
       assert_clean_server_state(bus, zc, avahi_server)
@@ -3745,13 +3772,13 @@ defmodule Zeroconf.AvahiTest do
               {:on_start, Messages.service_browser_interface()} => [
                 {:signals,
                  [
-                   {"ItemNew", [2, 0, "First", "_http._tcp", "local", 4]},
-                   {"AllForNow", []}
+                   {"AllForNow", []},
+                   {"ItemNew", [2, 0, "First", "_http._tcp", "local", 4]}
                  ]},
                 {:signals,
                  [
-                   {"ItemNew", [2, 0, "Second", "_http._tcp", "local", 4]},
-                   {"AllForNow", []}
+                   {"AllForNow", []},
+                   {"ItemNew", [2, 0, "Second", "_http._tcp", "local", 4]}
                  ]}
               ]
             }
@@ -3763,10 +3790,10 @@ defmodule Zeroconf.AvahiTest do
 
       assert FakeDBus.active_objects(bus) == %{}
 
-      assert [{:service_added, %Instance{name: "First"}}, :all_for_now] = Enum.take(stream, 2)
+      assert [{:service_added, %Instance{name: "First"}}] = Enum.take(stream, 1)
       assert_clean_server_state(bus, zc, avahi_server)
 
-      assert [{:service_added, %Instance{name: "Second"}}, :all_for_now] = Enum.take(stream, 2)
+      assert [{:service_added, %Instance{name: "Second"}}] = Enum.take(stream, 1)
       assert_clean_server_state(bus, zc, avahi_server)
 
       trace = FakeDBus.trace(bus)
@@ -4062,11 +4089,10 @@ defmodule Zeroconf.AvahiTest do
         4
       ])
 
-      wait_until(fn -> length(BrowseSubscriber.events(sub)) == 3 end)
+      wait_until(fn -> length(BrowseSubscriber.events(sub)) == 2 end)
 
       assert BrowseSubscriber.events(sub) == [
                {:service_added, inst},
-               :all_for_now,
                {:service_removed, inst}
              ]
 
@@ -4141,6 +4167,645 @@ defmodule Zeroconf.AvahiTest do
     end
   end
 
+  describe "bounded continuous discovery timeouts and batch marker removal (C21)" do
+    test "Avahi adapter omits :all_for_now on browse handles while preserving it on :record_browser and finite queries" do
+      {:ok, bus} = FakeDBus.start_link()
+
+      {:ok, bs} =
+        Zeroconf.Avahi.init(dbus: FakeDBus, dbus_opts: [bus: bus], watch_daemon: false)
+
+      state = %{
+        bs
+        | active_handles: %{
+            1 => :service_browser,
+            2 => :service_type_browser,
+            3 => :domain_browser,
+            4 => :record_browser
+          }
+      }
+
+      # Browse handles ignore :all_for_now without closing or dropping later events.
+      for id <- [1, 2, 3] do
+        assert {:ok, [], ^state} =
+                 Zeroconf.Avahi.handle_info({:avahi_event, id, :all_for_now}, state)
+
+        assert Map.has_key?(state.active_handles, id)
+      end
+
+      assert {:ok, [{:event, 1, {:service_added, %Instance{name: "AfterBatch"}}}], _next} =
+               Zeroconf.Avahi.handle_info(
+                 {:avahi_event, 1,
+                  {:item_new,
+                   %{
+                     interface: 2,
+                     protocol: 0,
+                     name: "AfterBatch",
+                     type: "_http._tcp",
+                     domain: "local",
+                     flags: 4
+                   }}},
+                 state
+               )
+
+      assert {:ok, [{:event, 2, {:service_type_added, "_ssh._tcp", "local", 2}}], _next} =
+               Zeroconf.Avahi.handle_info(
+                 {:avahi_event, 2,
+                  {:item_new,
+                   %{interface: 2, protocol: 0, type: "_ssh._tcp", domain: "local", flags: 4}}},
+                 state
+               )
+
+      assert {:ok, [{:event, 3, {:domain_added, "corp.local", 2}}], _next} =
+               Zeroconf.Avahi.handle_info(
+                 {:avahi_event, 3,
+                  {:item_new, %{interface: 2, protocol: 0, domain: "corp.local", flags: 4}}},
+                 state
+               )
+
+      # :record_browser preserves :all_for_now for finite query_record/4.
+      assert {:ok, [{:event, 4, :all_for_now}], ^state} =
+               Zeroconf.Avahi.handle_info({:avahi_event, 4, :all_for_now}, state)
+
+      :ok = Zeroconf.Avahi.terminate(:normal, bs)
+      GenServer.stop(bus)
+
+      # End-to-end finite query_record/4 and resolve_host/3 consume :all_for_now internally
+      # without terminating enumeration early and collect records/addresses through their timeout.
+      {bus2, zc} =
+        start_zeroconf(
+          bus_opts: [
+            scripts: %{
+              {:on_start, Messages.record_browser_interface()} => [
+                # query_record/4
+                {:signals,
+                 [
+                   {"ItemNew", [2, 0, "host.local", 1, 16, [3, ?k, ?=, ?1], 4]},
+                   {"AllForNow", []}
+                 ]},
+                # resolve_host/3 (A + AAAA)
+                {:signals,
+                 [
+                   {"ItemNew", [2, 0, "host.local", 1, 1, [192, 168, 1, 10], 4]},
+                   {"AllForNow", []}
+                 ]},
+                {:signals,
+                 [
+                   {"AllForNow", []}
+                 ]}
+              ]
+            }
+          ]
+        )
+
+      avahi_server = :sys.get_state(zc).backend_state.server
+
+      assert [%Record{name: "host.local", type: :txt, rdata: <<3, "k=1">>}] =
+               Zeroconf.query_record(zc, "host.local", :txt, timeout: 40) |> Enum.to_list()
+
+      assert [{192, 168, 1, 10}] =
+               Zeroconf.resolve_host(zc, "host.local", timeout: 40) |> Enum.to_list()
+
+      assert_clean_server_state(bus2, zc, avahi_server)
+    end
+
+    test "supports timeout: 0, finite timeout, and timeout: :infinity in lazy stream and into: pid modes across all 4 discovery functions" do
+      {bus, zc} = start_zeroconf()
+      avahi_server = :sys.get_state(zc).backend_state.server
+      initial_trace = FakeDBus.trace(bus)
+
+      # 1. Invalid :timeout rejected eagerly in both modes without D-Bus activity.
+      for bad_timeout <- [-1, :bad, 0x1_0000_0000] do
+        for stream_call <- [
+              fn -> Zeroconf.browse_services(zc, "_http._tcp", timeout: bad_timeout) end,
+              fn -> Zeroconf.browse_service_types(zc, timeout: bad_timeout) end,
+              fn -> Zeroconf.browse_domains(zc, timeout: bad_timeout) end,
+              fn -> Zeroconf.watch_record(zc, "host.local", :txt, timeout: bad_timeout) end
+            ] do
+          err = assert_raise Error, stream_call
+          assert err.reason == :invalid_option
+        end
+
+        for into_call <- [
+              fn ->
+                Zeroconf.browse_services(zc, "_http._tcp", into: self(), timeout: bad_timeout)
+              end,
+              fn -> Zeroconf.browse_service_types(zc, into: self(), timeout: bad_timeout) end,
+              fn -> Zeroconf.browse_domains(zc, into: self(), timeout: bad_timeout) end,
+              fn ->
+                Zeroconf.watch_record(zc, "host.local", :txt, into: self(), timeout: bad_timeout)
+              end
+            ] do
+          assert {:error, %Error{reason: :invalid_option}} = into_call.()
+        end
+      end
+
+      assert FakeDBus.trace(bus) == initial_trace
+
+      # 2. timeout: 0 in stream mode yields [] without opening any Avahi browser.
+      assert [] = Zeroconf.browse_services(zc, "_http._tcp", timeout: 0) |> Enum.to_list()
+      assert [] = Zeroconf.browse_service_types(zc, timeout: 0) |> Enum.to_list()
+      assert [] = Zeroconf.browse_domains(zc, timeout: 0) |> Enum.to_list()
+      assert [] = Zeroconf.watch_record(zc, "host.local", :txt, timeout: 0) |> Enum.to_list()
+      assert FakeDBus.trace(bus) == initial_trace
+
+      # 3. timeout: 0 in into: pid mode returns {:error, %Error{reason: :timeout}} without sending {ref, :timeout}.
+      for into_zero <- [
+            fn -> Zeroconf.browse_services(zc, "_http._tcp", into: self(), timeout: 0) end,
+            fn -> Zeroconf.browse_service_types(zc, into: self(), timeout: 0) end,
+            fn -> Zeroconf.browse_domains(zc, into: self(), timeout: 0) end,
+            fn -> Zeroconf.watch_record(zc, "host.local", :txt, into: self(), timeout: 0) end
+          ] do
+        assert {:error, %Error{reason: :timeout}} = into_zero.()
+      end
+
+      refute_any_ref_event(40)
+      assert_clean_server_state(bus, zc, avahi_server)
+
+      # 4. Finite timeout on silent watches in stream mode ends cleanly with [] and frees browsers.
+      assert [] = Zeroconf.browse_services(zc, "_http._tcp", timeout: 40) |> Enum.to_list()
+      assert [] = Zeroconf.browse_service_types(zc, timeout: 40) |> Enum.to_list()
+      assert [] = Zeroconf.browse_domains(zc, timeout: 40) |> Enum.to_list()
+      assert [] = Zeroconf.watch_record(zc, "host.local", :txt, timeout: 40) |> Enum.to_list()
+      refute_any_ref_event(40)
+      assert_clean_server_state(bus, zc, avahi_server)
+
+      # 5. Finite timeout on silent watches in into: pid mode delivers {ref, :timeout} once and frees browsers.
+      into_calls = [
+        fn -> Zeroconf.browse_services(zc, "_http._tcp", into: self(), timeout: 50) end,
+        fn -> Zeroconf.browse_service_types(zc, into: self(), timeout: 50) end,
+        fn -> Zeroconf.browse_domains(zc, into: self(), timeout: 50) end,
+        fn -> Zeroconf.watch_record(zc, "host.local", :txt, into: self(), timeout: 50) end
+      ]
+
+      for call <- into_calls do
+        assert {:ok, ref} = call.()
+        assert_receive {^ref, :timeout}, 500
+        assert {:error, :not_found} = Zeroconf.cancel(zc, ref)
+        refute_receive {^ref, _}, 40
+        assert_clean_server_state(bus, zc, avahi_server)
+      end
+
+      # 6. timeout: :infinity stays active across quiet intervals until cancelled or halted.
+      assert {:ok, inf_ref} =
+               Zeroconf.browse_services(zc, "_http._tcp", into: self(), timeout: :infinity)
+
+      [inf_path] = Map.keys(FakeDBus.active_objects(bus))
+      refute_receive {^inf_ref, :timeout}, 60
+
+      FakeDBus.emit_signal(
+        bus,
+        inf_path,
+        Messages.service_browser_interface(),
+        "ItemNew",
+        [2, 0, "StillAlive", "_http._tcp", "local", 4]
+      )
+
+      assert_receive {^inf_ref, {:service_added, %Instance{name: "StillAlive"}}}
+      assert :ok = Zeroconf.cancel(zc, inf_ref)
+      assert_clean_server_state(bus, zc, avahi_server)
+
+      FakeDBus.set_script(bus, {:on_start, Messages.service_browser_interface()}, [
+        {:signals, [{"ItemNew", [2, 0, "InfStream", "_http._tcp", "local", 4]}]}
+      ])
+
+      assert [{:service_added, %Instance{name: "InfStream"}}] =
+               Zeroconf.browse_services(zc, "_http._tcp", timeout: :infinity) |> Enum.take(1)
+
+      assert_clean_server_state(bus, zc, avahi_server)
+    end
+
+    test "busy watches across multiple AllForNow batches exclude :all_for_now and :done and deliver later discoveries" do
+      {bus, zc} = start_zeroconf()
+      avahi_server = :sys.get_state(zc).backend_state.server
+      s_iface = Messages.service_browser_interface()
+      r_iface = Messages.record_browser_interface()
+
+      # 1. Lazy stream mode across two AllForNow batches on browse_services.
+      stream_task =
+        Task.async(fn ->
+          Zeroconf.browse_services(zc, "_http._tcp", timeout: 140) |> Enum.to_list()
+        end)
+
+      s_path = wait_for_started_object(bus, zc, s_iface)
+
+      FakeDBus.emit_signal(bus, s_path, s_iface, "ItemNew", [
+        2,
+        0,
+        "Batch1",
+        "_http._tcp",
+        "local",
+        4
+      ])
+
+      FakeDBus.emit_signal(bus, s_path, s_iface, "AllForNow", [])
+      Process.sleep(25)
+
+      FakeDBus.emit_signal(bus, s_path, s_iface, "ItemNew", [
+        2,
+        0,
+        "Batch2",
+        "_http._tcp",
+        "local",
+        4
+      ])
+
+      FakeDBus.emit_signal(bus, s_path, s_iface, "AllForNow", [])
+
+      FakeDBus.emit_signal(bus, s_path, s_iface, "ItemRemove", [
+        2,
+        0,
+        "Batch1",
+        "_http._tcp",
+        "local",
+        4
+      ])
+
+      FakeDBus.emit_signal(bus, s_path, s_iface, "AllForNow", [])
+
+      stream_events = Task.await(stream_task, 1_000)
+
+      batch1 = %Instance{name: "Batch1", type: "_http._tcp", domain: "local", interface_index: 2}
+      batch2 = %Instance{name: "Batch2", type: "_http._tcp", domain: "local", interface_index: 2}
+
+      assert stream_events == [
+               {:service_added, batch1},
+               {:service_added, batch2},
+               {:service_removed, batch1}
+             ]
+
+      refute :all_for_now in stream_events
+      refute :done in stream_events
+      refute :timeout in stream_events
+      assert_clean_server_state(bus, zc, avahi_server)
+
+      # 2. Lazy stream mode across two AllForNow batches on watch_record (core suppresses :all_for_now).
+      rec_stream_task =
+        Task.async(fn ->
+          Zeroconf.watch_record(zc, "host.local", :txt, timeout: 140) |> Enum.to_list()
+        end)
+
+      r_path = wait_for_started_object(bus, zc, r_iface)
+
+      FakeDBus.emit_signal(bus, r_path, r_iface, "ItemNew", [
+        2,
+        0,
+        "host.local",
+        1,
+        16,
+        [3, ?a, ?=, ?1],
+        4
+      ])
+
+      FakeDBus.emit_signal(bus, r_path, r_iface, "AllForNow", [])
+      Process.sleep(25)
+
+      FakeDBus.emit_signal(bus, r_path, r_iface, "ItemNew", [
+        2,
+        0,
+        "host.local",
+        1,
+        16,
+        [3, ?a, ?=, ?2],
+        4
+      ])
+
+      FakeDBus.emit_signal(bus, r_path, r_iface, "AllForNow", [])
+
+      rec_events = Task.await(rec_stream_task, 1_000)
+
+      assert [
+               {:record_added, %Record{rdata: <<3, "a=1">>}},
+               {:record_added, %Record{rdata: <<3, "a=2">>}}
+             ] = rec_events
+
+      refute :all_for_now in rec_events
+      refute :done in rec_events
+      refute :timeout in rec_events
+      assert_clean_server_state(bus, zc, avahi_server)
+
+      # 3. into: pid mode across multiple AllForNow batches on both browse_services and watch_record:
+      #    events do not reset the deadline, markers never appear, and {ref, :timeout} arrives once.
+      assert {:ok, s_ref} =
+               Zeroconf.browse_services(zc, "_http._tcp", into: self(), timeout: 120)
+
+      assert {:ok, r_ref} =
+               Zeroconf.watch_record(zc, "host.local", :txt, into: self(), timeout: 120)
+
+      objs = FakeDBus.active_objects(bus)
+      s_path2 = path_for(objs, s_iface)
+      r_path2 = path_for(objs, r_iface)
+
+      FakeDBus.emit_signal(bus, s_path2, s_iface, "ItemNew", [
+        2,
+        0,
+        "Into1",
+        "_http._tcp",
+        "local",
+        4
+      ])
+
+      FakeDBus.emit_signal(bus, s_path2, s_iface, "AllForNow", [])
+
+      FakeDBus.emit_signal(bus, r_path2, r_iface, "ItemNew", [
+        2,
+        0,
+        "host.local",
+        1,
+        16,
+        [3, ?b, ?=, ?1],
+        4
+      ])
+
+      FakeDBus.emit_signal(bus, r_path2, r_iface, "AllForNow", [])
+      Process.sleep(30)
+
+      FakeDBus.emit_signal(bus, s_path2, s_iface, "ItemNew", [
+        2,
+        0,
+        "Into2",
+        "_http._tcp",
+        "local",
+        4
+      ])
+
+      FakeDBus.emit_signal(bus, s_path2, s_iface, "AllForNow", [])
+
+      FakeDBus.emit_signal(bus, r_path2, r_iface, "ItemNew", [
+        2,
+        0,
+        "host.local",
+        1,
+        16,
+        [3, ?b, ?=, ?2],
+        4
+      ])
+
+      FakeDBus.emit_signal(bus, r_path2, r_iface, "AllForNow", [])
+
+      collected = collect_ref_events([s_ref, r_ref], 6, [])
+
+      s_events = for {^s_ref, ev} <- collected, do: ev
+      r_events = for {^r_ref, ev} <- collected, do: ev
+
+      assert s_events == [
+               {:service_added,
+                %Instance{name: "Into1", type: "_http._tcp", domain: "local", interface_index: 2}},
+               {:service_added,
+                %Instance{name: "Into2", type: "_http._tcp", domain: "local", interface_index: 2}},
+               :timeout
+             ]
+
+      assert [
+               {:record_added, %Record{rdata: <<3, "b=1">>}},
+               {:record_added, %Record{rdata: <<3, "b=2">>}},
+               :timeout
+             ] = r_events
+
+      refute_receive {^s_ref, _}, 40
+      refute_receive {^r_ref, _}, 40
+      assert_clean_server_state(bus, zc, avahi_server)
+    end
+
+    test "slow stream consumer releases Avahi browser on expiry even while paused" do
+      {bus, zc} =
+        start_zeroconf(
+          bus_opts: [
+            scripts: %{
+              {:on_start, Messages.service_browser_interface()} => [
+                {:signals, [{"ItemNew", [2, 0, "First", "_http._tcp", "local", 4]}]}
+              ]
+            }
+          ]
+        )
+
+      avahi_server = :sys.get_state(zc).backend_state.server
+
+      seen =
+        Zeroconf.browse_services(zc, "_http._tcp", timeout: 80)
+        |> Enum.map(fn event ->
+          # While paused inside the consumer, the server-side expiry timer must still
+          # release the Avahi D-Bus browser promptly without waiting for the next pull.
+          assert map_size(FakeDBus.active_objects(bus)) == 1
+          wait_until(fn -> FakeDBus.active_objects(bus) == %{} end, 100)
+          event
+        end)
+
+      assert [{:service_added, %Instance{name: "First"}}] = seen
+      refute_any_ref_event(40)
+      assert_clean_server_state(bus, zc, avahi_server)
+    end
+
+    test "explicit cancel, owner death, early halt, and terminal error cancel timeout timer and suppress later :timeout" do
+      {bus, zc} = start_zeroconf()
+      avahi_server = :sys.get_state(zc).backend_state.server
+      s_iface = Messages.service_browser_interface()
+
+      # 1. Explicit cancel before expiry cancels the server timer and prevents {ref, :timeout}.
+      assert {:ok, cancel_ref} =
+               Zeroconf.browse_services(zc, "_http._tcp", into: self(), timeout: 80)
+
+      %{timer_ref: cancel_timer} = Map.fetch!(:sys.get_state(zc).handle_meta, cancel_ref)
+      assert is_reference(cancel_timer)
+      assert Process.read_timer(cancel_timer) != false
+
+      assert :ok = Zeroconf.cancel(zc, cancel_ref)
+      assert Process.read_timer(cancel_timer) == false
+      assert :sys.get_state(zc).handle_meta == %{}
+      assert_clean_server_state(bus, zc, avahi_server)
+      refute_receive {^cancel_ref, :timeout}, 140
+
+      # 2. Owner death before expiry releases browser and cancels timeout timer cleanly.
+      owner =
+        spawn(fn ->
+          receive do
+            :die -> :ok
+          end
+        end)
+
+      mon = Process.monitor(owner)
+
+      assert {:ok, dead_ref} =
+               Zeroconf.browse_services(zc, "_http._tcp", into: owner, timeout: 80)
+
+      %{timer_ref: dead_timer} = Map.fetch!(:sys.get_state(zc).handle_meta, dead_ref)
+      assert is_reference(dead_timer)
+      assert Process.read_timer(dead_timer) != false
+
+      assert map_size(FakeDBus.active_objects(bus)) == 1
+      send(owner, :die)
+      assert_receive {:DOWN, ^mon, :process, ^owner, :normal}, 500
+      wait_until(fn -> FakeDBus.active_objects(bus) == %{} end)
+      assert_clean_server_state(bus, zc, avahi_server)
+      assert Process.read_timer(dead_timer) == false
+      assert :sys.get_state(zc).handle_meta == %{}
+      # Wait past original timeout to confirm no stale timer error or leak.
+      Process.sleep(110)
+      assert_clean_server_state(bus, zc, avahi_server)
+
+      # 3. Early halt on a bounded stream terminates relay, frees browser, and leaves no stray :timeout.
+      FakeDBus.set_script(bus, {:on_start, s_iface}, [
+        {:signals,
+         [
+           {"ItemNew", [2, 0, "Quick", "_http._tcp", "local", 4]},
+           {"ItemNew", [2, 0, "Extra", "_http._tcp", "local", 4]}
+         ]}
+      ])
+
+      caller = self()
+
+      assert [{:service_added, %Instance{name: "Quick"}}] =
+               Zeroconf.browse_services(zc, "_http._tcp", timeout: 5_000)
+               |> Stream.each(fn _event ->
+                 [{_ref, %{owner: relay}}] = Map.to_list(:sys.get_state(zc).registry.refs)
+                 send(caller, {:halt_relay, relay, Process.monitor(relay)})
+               end)
+               |> Enum.take(1)
+
+      assert_receive {:halt_relay, halt_relay, halt_relay_mon}
+      assert_receive {:DOWN, ^halt_relay_mon, :process, ^halt_relay, _reason}, 500
+      assert_clean_server_state(bus, zc, avahi_server)
+      assert :sys.get_state(zc).handle_meta == %{}
+      refute_any_ref_event(130)
+
+      # 4. Terminal Avahi Failure before expiry cancels timer, delivers error once, and suppresses :timeout.
+      assert {:ok, err_ref} =
+               Zeroconf.browse_services(zc, "_http._tcp", into: self(), timeout: 80)
+
+      %{timer_ref: err_timer} = Map.fetch!(:sys.get_state(zc).handle_meta, err_ref)
+      assert is_reference(err_timer)
+      assert Process.read_timer(err_timer) != false
+
+      [err_path] = Map.keys(FakeDBus.active_objects(bus))
+      FakeDBus.emit_signal(bus, err_path, s_iface, "Failure", ["browse failed"])
+
+      assert_receive {^err_ref, {:error, %Error{reason: :daemon_error, detail: "browse failed"}}}
+      assert :sys.get_state(zc).handle_meta == %{}
+      assert Process.read_timer(err_timer) == false
+      assert {:error, :not_found} = Zeroconf.cancel(zc, err_ref)
+      assert_clean_server_state(bus, zc, avahi_server)
+      refute_receive {^err_ref, :timeout}, 130
+
+      # 5. Terminal Avahi Failure on a bounded stream raises immediately, terminates
+      #    the relay before the deadline while the enumerator stays alive, and leaves
+      #    no stray events in the enumerator's mailbox.
+      fail_enum =
+        spawn(fn ->
+          result =
+            try do
+              Zeroconf.browse_services(zc, "_http._tcp", timeout: 5_000) |> Enum.to_list()
+              :unexpected_ok
+            rescue
+              e in Error -> {:raised, e}
+            end
+
+          send(caller, {:stream_failed, result})
+
+          receive do
+            :release ->
+              {:messages, remaining} = Process.info(self(), :messages)
+              send(caller, {:enum_mailbox, remaining})
+          end
+        end)
+
+      fail_enum_mon = Process.monitor(fail_enum)
+      fail_path = wait_for_started_object(bus, zc, s_iface)
+      [{_ref, %{owner: fail_relay}}] = Map.to_list(:sys.get_state(zc).registry.refs)
+      fail_relay_mon = Process.monitor(fail_relay)
+
+      FakeDBus.emit_signal(bus, fail_path, s_iface, "Failure", ["stream browse failed"])
+
+      assert_receive {:stream_failed,
+                      {:raised, %Error{reason: :daemon_error, detail: "stream browse failed"}}},
+                     1_000
+
+      assert Process.alive?(fail_enum)
+      assert_receive {:DOWN, ^fail_relay_mon, :process, ^fail_relay, _reason}, 500
+      assert_clean_server_state(bus, zc, avahi_server)
+      assert :sys.get_state(zc).handle_meta == %{}
+
+      Process.sleep(100)
+      send(fail_enum, :release)
+      assert_receive {:enum_mailbox, []}, 500
+      assert_receive {:DOWN, ^fail_enum_mon, :process, ^fail_enum, :normal}, 500
+      refute_any_ref_event(50)
+    end
+
+    test "independent refs with different timeouts expire independently without disturbing each other" do
+      {bus, zc} = start_zeroconf()
+      avahi_server = :sys.get_state(zc).backend_state.server
+      s_iface = Messages.service_browser_interface()
+
+      assert {:ok, ref_short} =
+               Zeroconf.browse_services(zc, "_short._tcp", into: self(), timeout: 60)
+
+      [path_short] = Map.keys(FakeDBus.active_objects(bus))
+
+      assert {:ok, ref_long} =
+               Zeroconf.browse_services(zc, "_long._tcp", into: self(), timeout: 220)
+
+      [path_long] =
+        FakeDBus.active_objects(bus) |> Map.keys() |> Enum.reject(&(&1 == path_short))
+
+      assert {:ok, ref_inf} =
+               Zeroconf.browse_services(zc, "_inf._tcp", into: self(), timeout: :infinity)
+
+      [path_inf] =
+        FakeDBus.active_objects(bus)
+        |> Map.keys()
+        |> Enum.reject(&(&1 in [path_short, path_long]))
+
+      # Short ref expires first; long and infinite refs remain active and continue receiving events.
+      assert_receive {^ref_short, :timeout}, 500
+      assert {:error, :not_found} = Zeroconf.cancel(zc, ref_short)
+      refute Map.has_key?(FakeDBus.active_objects(bus), path_short)
+      assert Map.has_key?(FakeDBus.active_objects(bus), path_long)
+      assert Map.has_key?(FakeDBus.active_objects(bus), path_inf)
+
+      FakeDBus.emit_signal(bus, path_long, s_iface, "ItemNew", [
+        2,
+        0,
+        "LongAlive",
+        "_long._tcp",
+        "local",
+        4
+      ])
+
+      FakeDBus.emit_signal(bus, path_inf, s_iface, "ItemNew", [
+        2,
+        0,
+        "InfAlive1",
+        "_inf._tcp",
+        "local",
+        4
+      ])
+
+      assert_receive {^ref_long, {:service_added, %Instance{name: "LongAlive"}}}
+      assert_receive {^ref_inf, {:service_added, %Instance{name: "InfAlive1"}}}
+
+      # Long ref expires next; infinite ref stays alive and unaffected.
+      assert_receive {^ref_long, :timeout}, 600
+      assert {:error, :not_found} = Zeroconf.cancel(zc, ref_long)
+      assert Map.keys(FakeDBus.active_objects(bus)) == [path_inf]
+
+      FakeDBus.emit_signal(bus, path_inf, s_iface, "ItemNew", [
+        2,
+        0,
+        "InfAlive2",
+        "_inf._tcp",
+        "local",
+        4
+      ])
+
+      assert_receive {^ref_inf, {:service_added, %Instance{name: "InfAlive2"}}}
+      refute_receive {^ref_short, _}, 30
+      refute_receive {^ref_long, _}, 30
+      refute_receive {^ref_inf, :timeout}, 30
+
+      assert :ok = Zeroconf.cancel(zc, ref_inf)
+      assert_clean_server_state(bus, zc, avahi_server)
+    end
+  end
+
   defp refute_any_ref_event(timeout) do
     receive do
       {ref, _} = msg when is_reference(ref) ->
@@ -4195,6 +4860,7 @@ defmodule Zeroconf.AvahiTest do
     server_state = :sys.get_state(avahi_server)
 
     assert zc_state.registry.refs == %{}
+    assert zc_state.handle_meta == %{}
     assert zc_state.pending == %{}
     assert zc_state.backend_state.active_handles == %{}
     assert zc_state.backend_state.host_children == %{}
@@ -4220,6 +4886,19 @@ defmodule Zeroconf.AvahiTest do
       |> Enum.count(&(&1 != nil))
 
     assert map_size(FakeDBus.active_matches(bus)) == expected_matches
+  end
+
+  defp wait_for_started_object(bus, zc, interface) do
+    wait_until(fn ->
+      started? =
+        Enum.any?(FakeDBus.active_objects(bus), fn {_path, obj} ->
+          obj.interface == interface and obj.started?
+        end)
+
+      started? and map_size(:sys.get_state(zc).registry.refs) == 1
+    end)
+
+    path_for(FakeDBus.active_objects(bus), interface)
   end
 
   defp path_for(objects, interface) do
