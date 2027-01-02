@@ -157,7 +157,7 @@ defmodule Zeroconf.Avahi do
   @type pending_kind ::
           {:register_service, String.t()}
           | :register_record
-          | :update_record
+          | {:update_record, Server.handle_id()}
           | {:watcher, watcher_kind()}
           | {:host_watch, pending_host_watch()}
           | :resolve_service_meta
@@ -411,7 +411,13 @@ defmodule Zeroconf.Avahi do
       :ok = Server.start_update_record(state.server, token, handle_id, rdata, ttl, deadline)
 
       {:pending, token,
-       put_pending(state, token, :update_record, deadline, @pending_timeout_grace)}
+       put_pending(
+         state,
+         token,
+         {:update_record, handle_id},
+         deadline,
+         @pending_timeout_grace
+       )}
     end
   end
 
@@ -672,7 +678,7 @@ defmodule Zeroconf.Avahi do
     {:ok, [{:pending_reply, token, {:handle, handle_id}}], put_handle(state, handle_id, :record)}
   end
 
-  defp translate_pending_reply(state, token, :update_record, :ok) do
+  defp translate_pending_reply(state, token, {:update_record, _handle_id}, :ok) do
     {:ok, [{:pending_reply, token, :ok}], state}
   end
 
@@ -719,7 +725,12 @@ defmodule Zeroconf.Avahi do
   defp handle_direct_pending_reply(state, token, raw_result) do
     case Map.pop(state.pending, token) do
       {nil, _pending} ->
-        maybe_cancel_late_handle(state, raw_result)
+        if raw_result == :ok do
+          :ok = Server.cancel_pending_async(state.server, token)
+        else
+          maybe_cancel_late_handle(state, raw_result)
+        end
+
         {:ok, [], state}
 
       {entry, next_pending} ->
@@ -727,12 +738,20 @@ defmodule Zeroconf.Avahi do
         next_state = %{state | pending: next_pending}
 
         if not match?({:error, _}, raw_result) and deadline_expired?(entry.deadline) do
-          maybe_cancel_late_handle(next_state, raw_result)
+          cleanup_expired_direct_reply(next_state, token, entry.kind, raw_result)
           {:ok, [{:pending_reply, token, {:error, to_error(:timeout)}}], next_state}
         else
           translate_pending_reply(next_state, token, entry.kind, raw_result)
         end
     end
+  end
+
+  defp cleanup_expired_direct_reply(state, token, {:update_record, handle_id}, :ok) do
+    :ok = Server.rollback_update_async(state.server, handle_id, token)
+  end
+
+  defp cleanup_expired_direct_reply(state, _token, _kind, raw_result) do
+    maybe_cancel_late_handle(state, raw_result)
   end
 
   defp handle_host_watch_child_reply(state, public_token, child_token, raw_result) do

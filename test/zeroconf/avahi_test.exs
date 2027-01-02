@@ -229,6 +229,129 @@ defmodule Zeroconf.AvahiTest do
       assert FakeDBus.active_objects(bus) == %{}
     end
 
+    test "update_record racing with deadline expiry or cancel_pending rolls back to original alias IP" do
+      # 1. Delayed Zeroconf.Server processing {:avahi_pending_reply, token, :ok} after deadline
+      #    reports :timeout AND triggers async rollback to the original IP on a fresh EntryGroup.
+      {bus1, zc1} = start_zeroconf(backend_opts: [call_timeout: 50])
+      avahi_server1 = :sys.get_state(zc1).backend_state.server
+      parent = self()
+
+      assert {:ok, ref1} = Zeroconf.register_alias(zc1, "race1.local", {192, 0, 2, 50}, ttl: 120)
+      [orig_path1] = Map.keys(FakeDBus.active_objects(bus1))
+
+      FakeDBus.set_script(bus1, "Commit", [
+        {:callback,
+         fn %{path: path}, st ->
+           send(parent, {:commit_entered, self()})
+
+           receive do
+             :proceed_commit -> :ok
+           end
+
+           # Establish the new address right before deadline while Zeroconf.Server is suspended
+           signal = %{
+             path: path,
+             interface: Messages.entry_group_interface(),
+             member: "StateChanged",
+             body: [Flags.entry_group_established(), ""]
+           }
+
+           Enum.each(st.matches, fn {ref, %{conn_id: cid, owner: owner, rule: rule}} ->
+             if Map.get(rule, :path) == path and
+                  Map.get(rule, :interface) == Messages.entry_group_interface() do
+               send(owner, {:fake_dbus_signal, cid, ref, signal})
+             end
+           end)
+
+           {{:ok, []}, st}
+         end}
+      ])
+
+      upd_task =
+        Task.async(fn ->
+          Zeroconf.update_record(zc1, ref1, <<192, 0, 2, 51>>, ttl: 60)
+        end)
+
+      assert_receive {:commit_entered, bus_pid}
+
+      # Suspend zc1 BEFORE Commit establishes so avahi_server1 establishes the new IP
+      # before deadline and delivers {:avahi_pending_reply, token, :ok} into zc1's mailbox.
+      :sys.suspend(zc1)
+
+      try do
+        send(bus_pid, :proceed_commit)
+
+        # Wait for avahi_server1 to finish establishing <<192, 0, 2, 51>>
+        wait_until(fn ->
+          case Map.values(:sys.get_state(avahi_server1).handles) do
+            [%{record_update: nil, last_update: {_tok, _old}, machine: m}] ->
+              elem(m.registration, 1).rdata == <<192, 0, 2, 51>>
+
+            _ ->
+              false
+          end
+        end)
+
+        # Let the 50ms deadline expire while zc1 is still suspended
+        Process.sleep(80)
+      after
+        :sys.resume(zc1)
+      end
+
+      assert {:error, %Error{reason: :timeout}} = Task.await(upd_task, 2_000)
+
+      # Rollback MUST restore the original <<192, 0, 2, 50>>, ttl: 120 on a fresh EntryGroup
+      wait_until(fn ->
+        case Map.values(:sys.get_state(avahi_server1).handles) do
+          [%{path: path, record_update: nil, machine: m}] when path != orig_path1 ->
+            spec = elem(m.registration, 1)
+            spec.rdata == <<192, 0, 2, 50>> and spec.ttl == 120
+
+          _ ->
+            false
+        end
+      end)
+
+      assert :ok = Zeroconf.cancel(zc1, ref1)
+      assert_clean_server_state(bus1, zc1, avahi_server1)
+
+      # 2. cancel_pending racing immediately after Avahi.Server already established the update
+      #    rolls back via last_update token and is idempotent on repeat calls.
+      {bus2, zc2} = start_zeroconf()
+      avahi_server2 = :sys.get_state(zc2).backend_state.server
+
+      assert {:ok, ref2} = Zeroconf.register_alias(zc2, "race2.local", {192, 0, 2, 60}, ttl: 120)
+      [orig_path2] = Map.keys(FakeDBus.active_objects(bus2))
+
+      assert :ok = Zeroconf.update_record(zc2, ref2, <<192, 0, 2, 61>>, ttl: 90)
+
+      [%{last_update: {last_tok, _old_spec}}] = Map.values(:sys.get_state(avahi_server2).handles)
+      assert is_reference(last_tok)
+
+      # Simulate late cancel_pending(last_tok) arriving after establishment
+      assert :ok = Zeroconf.Avahi.Server.cancel_pending(avahi_server2, last_tok)
+
+      wait_until(fn ->
+        case Map.values(:sys.get_state(avahi_server2).handles) do
+          [%{path: path, record_update: nil, last_update: nil, machine: m}]
+          when path != orig_path2 ->
+            spec = elem(m.registration, 1)
+            spec.rdata == <<192, 0, 2, 60>> and spec.ttl == 120
+
+          _ ->
+            false
+        end
+      end)
+
+      # Repeated cancel_pending(last_tok) is an idempotent no-op
+      [%{path: rolled_back_path}] = Map.values(:sys.get_state(avahi_server2).handles)
+      assert :ok = Zeroconf.Avahi.Server.cancel_pending(avahi_server2, last_tok)
+      assert [%{path: ^rolled_back_path}] = Map.values(:sys.get_state(avahi_server2).handles)
+
+      assert :ok = Zeroconf.cancel(zc2, ref2)
+      assert_clean_server_state(bus2, zc2, avahi_server2)
+    end
+
     test "register_alias async EntryGroup StateChanged collision returns {:error, :collision} and frees group" do
       {bus, zc} = start_zeroconf(bus_opts: [auto_establish?: false])
 
