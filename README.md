@@ -24,25 +24,34 @@ end
 ## Usage
 
 Start `Zeroconf` in your supervision tree (on Linux it auto-selects
-`Zeroconf.Avahi`). Public discovery functions (`browse_services/3`,
+`Zeroconf.Avahi`). Public continuous discovery functions (`browse_services/3`,
 `browse_service_types/2`, `browse_domains/2`, `watch_record/4`) return lazy
 event-payload streams by default, or opt into immediate `{ref, event}` message
-delivery with `into: pid`:
+delivery with `into: pid`. Both modes accept `timeout: :infinity` (default) or
+a finite duration in milliseconds:
 
 ```elixir
-# Lazy event stream (starts the Avahi browser on enumeration and cleans up on halt)
-Zeroconf.browse_services(zc, "_http._tcp")
-|> Enum.take(5)
+# Bounded lazy stream (opens the Avahi browser on enumeration and ends normally
+# after 3 seconds without a sentinel)
+Zeroconf.browse_services(zc, "_http._tcp", timeout: 3_000)
+|> Enum.to_list()
 
-# Immediate message subscription owned by the `:into` recipient
-{:ok, ref} = Zeroconf.browse_services(zc, "_http._tcp", into: self())
-:ok = Zeroconf.cancel(zc, ref)
+# Immediate message subscription owned by the `:into` recipient (delivers
+# `{^ref, :timeout}` once and frees the Avahi browser on expiry)
+{:ok, ref} = Zeroconf.browse_services(zc, "_http._tcp", into: self(), timeout: 3_000)
+
+receive do
+  {^ref, :timeout} -> :done
+end
 ```
 
-Discovery functions use `:into` to designate the message recipient and monitored
-owner (rejecting `:owner`), whereas publishing functions (`register_service/2`,
-`register_alias/4`, `register_record/3`) retain `:owner` for registration
-ownership.
+Internal daemon batch markers (`:all_for_now` and `:done`) are not emitted on
+public continuous discovery handles; finite queries (`resolve_service/3`,
+`resolve_host/3`, `resolve_address/3`, and `query_record/4`) retain their
+existing bounded resolution semantics. Discovery functions use `:into` to
+designate the message recipient and monitored owner (rejecting `:owner`),
+whereas publishing functions (`register_service/2`, `register_alias/4`,
+`register_record/3`) retain `:owner` for registration ownership.
 
 ## Documentation
 

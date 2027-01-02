@@ -79,18 +79,31 @@ defmodule Zeroconf.Avahi do
 
   ## Discovery Delivery Modes
 
-  Public discovery functions (`Zeroconf.browse_services/3`,
+  Public continuous discovery functions (`Zeroconf.browse_services/3`,
   `Zeroconf.browse_service_types/2`, `Zeroconf.browse_domains/2`, and
   `Zeroconf.watch_record/4`) default to lazy event-payload streams and opt into
-  immediate `{ref, event}` message subscriptions with `into: pid`:
+  immediate `{ref, event}` message subscriptions with `into: pid`. Both modes
+  accept `timeout: :infinity` (default) or a finite millisecond budget
+  (`0..0xFFFF_FFFF`):
 
-      # Lazy stream (opens the Avahi browser on enumeration and cleans up on halt)
-      Zeroconf.browse_services(zc, "_http._tcp")
-      |> Enum.take(5)
+      # Bounded lazy stream (opens the Avahi browser on enumeration, ends normally
+      # after 3 seconds without a sentinel, and frees the browser)
+      Zeroconf.browse_services(zc, "_http._tcp", timeout: 3_000)
+      |> Enum.to_list()
 
-      # Immediate message subscription owned by the `:into` recipient
-      {:ok, ref} = Zeroconf.browse_services(zc, "_http._tcp", into: self())
-      :ok = Zeroconf.cancel(zc, ref)
+      # Bounded message subscription owned by the `:into` recipient (releases the
+      # browser and delivers `{^ref, :timeout}` once on expiry)
+      {:ok, ref} = Zeroconf.browse_services(zc, "_http._tcp", into: self(), timeout: 3_000)
+
+      receive do
+        {^ref, :timeout} -> :done
+      end
+
+  Internal daemon batch markers (`:all_for_now` and `:done`) are not emitted on
+  public continuous discovery handles; Avahi's `AllForNow` signal is ignored on
+  service, service-type, and domain browsers without closing or interrupting
+  them, and is preserved internally only on `RecordBrowser` and `watch_host/3`
+  for finite `Zeroconf.query_record/4` and `Zeroconf.resolve_host/3` queries.
 
   On public discovery functions, `:into` designates the recipient and monitored
   owner (`:owner` is rejected). Publishing functions
@@ -1156,7 +1169,7 @@ defmodule Zeroconf.Avahi do
     end
   end
 
-  defp translate_handle_event(state, handle_id, _kind, :all_for_now) do
+  defp translate_handle_event(state, handle_id, :record_browser, :all_for_now) do
     {:ok, [{:event, handle_id, :all_for_now}], state}
   end
 

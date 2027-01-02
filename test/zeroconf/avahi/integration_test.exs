@@ -64,7 +64,9 @@ defmodule Zeroconf.Avahi.IntegrationTest do
       assert {:ok, browse_ref} =
                Zeroconf.browse_services(zc, svc_type, domain: "local", into: self())
 
-      instance = wait_for_service_and_all_for_now(browse_ref, svc_name, svc_type)
+      instance = wait_for_service_added(browse_ref, svc_name, svc_type)
+      refute_receive {^browse_ref, :all_for_now}, 100
+      refute_receive {^browse_ref, :done}, 20
 
       assert %Instance{
                name: ^svc_name,
@@ -234,16 +236,22 @@ defmodule Zeroconf.Avahi.IntegrationTest do
                )
 
       assert {:ok, type_ref} = Zeroconf.browse_service_types(zc, domain: "local", into: self())
-      wait_for_service_type_and_all_for_now(type_ref, svc_type)
+      wait_for_service_type_added(type_ref, svc_type)
+      refute_receive {^type_ref, :all_for_now}, 100
+      refute_receive {^type_ref, :done}, 20
 
-      assert {:ok, browse_dom_ref} = Zeroconf.browse_domains(zc, type: :browse, into: self())
-      wait_for_all_for_now(browse_dom_ref)
+      assert {:ok, browse_dom_ref} =
+               Zeroconf.browse_domains(zc, type: :browse, into: self(), timeout: 500)
 
-      assert {:ok, reg_dom_ref} = Zeroconf.browse_domains(zc, type: :register, into: self())
-      wait_for_all_for_now(reg_dom_ref)
+      wait_for_timeout_without_batch_markers(browse_dom_ref)
 
-      assert :ok = Zeroconf.cancel(zc, reg_dom_ref)
-      assert :ok = Zeroconf.cancel(zc, browse_dom_ref)
+      assert {:ok, reg_dom_ref} =
+               Zeroconf.browse_domains(zc, type: :register, into: self(), timeout: 500)
+
+      wait_for_timeout_without_batch_markers(reg_dom_ref)
+
+      assert {:error, :not_found} = Zeroconf.cancel(zc, reg_dom_ref)
+      assert {:error, :not_found} = Zeroconf.cancel(zc, browse_dom_ref)
       assert :ok = Zeroconf.cancel(zc, type_ref)
       assert :ok = Zeroconf.cancel(zc, reg_ref)
     end
@@ -705,10 +713,9 @@ defmodule Zeroconf.Avahi.IntegrationTest do
       assert {:ok, browse_ref} =
                Zeroconf.browse_services(zc, svc_type, domain: "local", into: self())
 
-      # Collect all :service_added events for this service through :all_for_now and a
-      # brief settle window so any uncoalesced dual-stack duplicate would be observed.
-      added =
-        collect_service_events_until_all_for_now(browse_ref, :service_added, svc_name, svc_type)
+      # Collect all :service_added events for this service across a settle window so
+      # any uncoalesced dual-stack duplicate or batch marker would be observed.
+      added = collect_service_additions(browse_ref, svc_name, svc_type)
 
       assert added != []
 
@@ -887,6 +894,130 @@ defmodule Zeroconf.Avahi.IntegrationTest do
       assert :ok = Zeroconf.cancel(zc, reg_ref)
       assert_clean_live_handles(zc, avahi_server)
     end
+
+    test "bounded browse_services stream with timeout: ms collects services, omits batch markers, and releases browser" do
+      zc = start_zeroconf(backend: Zeroconf.Avahi)
+      avahi_server = :sys.get_state(zc).backend_state.server
+      token = unique_token()
+      svc_name = "zc-bounded-#{token}"
+      svc_type = unique_service_type(token)
+
+      # timeout: 0 returns [] without opening any Avahi browser.
+      assert [] =
+               Zeroconf.browse_services(zc, svc_type, domain: "local", timeout: 0)
+               |> Enum.to_list()
+
+      assert_clean_live_handles(zc, avahi_server)
+
+      assert {:ok, reg_ref, %Service{name: ^svc_name, type: ^svc_type}} =
+               Zeroconf.register_service(zc,
+                 name: svc_name,
+                 type: svc_type,
+                 port: 4342
+               )
+
+      events =
+        Zeroconf.browse_services(zc, svc_type, domain: "local", timeout: 1_000)
+        |> Enum.to_list()
+
+      assert Enum.any?(events, fn
+               {:service_added, %Instance{name: ^svc_name, type: ^svc_type, domain: "local"}} ->
+                 true
+
+               _other ->
+                 false
+             end)
+
+      refute :all_for_now in events
+      refute :done in events
+      refute :timeout in events
+
+      # Only the published service registration remains open on avahi_server.
+      assert_live_handle_count(zc, avahi_server, 1)
+
+      assert :ok = Zeroconf.cancel(zc, reg_ref)
+      assert_clean_live_handles(zc, avahi_server)
+    end
+
+    test "bounded into: pid discovery delivers {ref, :timeout}, omits batch markers, releases browser, and preserves query_record/4 + resolve_host/3" do
+      zc = start_zeroconf(backend: Zeroconf.Avahi)
+      avahi_server = :sys.get_state(zc).backend_state.server
+      token = unique_token()
+      svc_name = "zc-into-to-#{token}"
+      svc_type = unique_service_type(token)
+      rec_name = "zc-into-rec-#{token}.local"
+      rdata = <<6, "c21=ok">>
+      alias_name = "zc-into-alias-#{token}.local"
+      alias_ip = {192, 0, 2, 221}
+
+      assert {:ok, svc_reg_ref, %Service{}} =
+               Zeroconf.register_service(zc, name: svc_name, type: svc_type, port: 4343)
+
+      assert {:ok, rec_reg_ref} =
+               Zeroconf.register_record(zc, %Record{
+                 name: rec_name,
+                 type: :txt,
+                 class: :in,
+                 rdata: rdata,
+                 ttl: 120
+               })
+
+      assert {:ok, alias_reg_ref} = Zeroconf.register_alias(zc, alias_name, alias_ip)
+
+      assert {:ok, s_ref} =
+               Zeroconf.browse_services(zc, svc_type, domain: "local", into: self(), timeout: 900)
+
+      assert {:ok, r_ref} =
+               Zeroconf.watch_record(zc, rec_name, :txt, into: self(), timeout: 900)
+
+      s_events = collect_events_until_timeout(s_ref)
+      r_events = collect_events_until_timeout(r_ref)
+
+      assert Enum.any?(s_events, fn
+               {:service_added, %Instance{name: ^svc_name, type: ^svc_type}} -> true
+               _other -> false
+             end)
+
+      assert Enum.any?(r_events, fn
+               {:record_added, %Record{name: ^rec_name, type: :txt, rdata: ^rdata, ttl: nil}} ->
+                 true
+
+               _other ->
+                 false
+             end)
+
+      refute :all_for_now in s_events
+      refute :done in s_events
+      refute :all_for_now in r_events
+      refute :done in r_events
+
+      assert {:error, :not_found} = Zeroconf.cancel(zc, s_ref)
+      assert {:error, :not_found} = Zeroconf.cancel(zc, r_ref)
+      refute_receive {^s_ref, _}, 100
+      refute_receive {^r_ref, _}, 100
+
+      # Only the three published registrations remain open on avahi_server.
+      assert_live_handle_count(zc, avahi_server, 3)
+
+      # Finite query_record/4 and resolve_host/3 still work via internal :all_for_now.
+      assert [%Record{name: ^rec_name, type: :txt, rdata: ^rdata, ttl: nil}] =
+               zc
+               |> Zeroconf.query_record(rec_name, :txt, timeout: @resolve_timeout)
+               |> Stream.filter(&(&1.rdata == rdata))
+               |> Enum.take(1)
+
+      assert [^alias_ip] =
+               zc
+               |> Zeroconf.resolve_host(alias_name, timeout: @resolve_timeout, family: :inet)
+               |> Enum.take(1)
+
+      assert_live_handle_count(zc, avahi_server, 3)
+
+      assert :ok = Zeroconf.cancel(zc, alias_reg_ref)
+      assert :ok = Zeroconf.cancel(zc, rec_reg_ref)
+      assert :ok = Zeroconf.cancel(zc, svc_reg_ref)
+      assert_clean_live_handles(zc, avahi_server)
+    end
   end
 
   # ---------------------------------------------------------------------------
@@ -1062,46 +1193,6 @@ defmodule Zeroconf.Avahi.IntegrationTest do
 
   defp loopback_timeout_reason?(_other), do: false
 
-  defp wait_for_service_and_all_for_now(ref, expected_name, expected_type) do
-    deadline = System.monotonic_time(:millisecond) + @receive_timeout
-    do_wait_for_service_and_all_for_now(ref, expected_name, expected_type, nil, false, deadline)
-  end
-
-  defp do_wait_for_service_and_all_for_now(_ref, _name, _type, %Instance{} = inst, true, _dl) do
-    inst
-  end
-
-  defp do_wait_for_service_and_all_for_now(ref, name, type, found, all_for_now?, deadline) do
-    remaining = max(deadline - System.monotonic_time(:millisecond), 0)
-
-    receive do
-      {^ref, {:service_added, %Instance{name: ^name, type: ^type} = instance}} ->
-        do_wait_for_service_and_all_for_now(
-          ref,
-          name,
-          type,
-          found || instance,
-          all_for_now?,
-          deadline
-        )
-
-      {^ref, :all_for_now} ->
-        do_wait_for_service_and_all_for_now(ref, name, type, found, true, deadline)
-
-      {^ref, {:error, %Error{} = err}} ->
-        flunk("browse_services failed: #{inspect(err)}")
-
-      {^ref, _other} ->
-        do_wait_for_service_and_all_for_now(ref, name, type, found, all_for_now?, deadline)
-    after
-      remaining ->
-        flunk(
-          "timed out waiting for service #{name} (#{type}) and :all_for_now " <>
-            "(found=#{inspect(found != nil)}, all_for_now=#{inspect(all_for_now?)})"
-        )
-    end
-  end
-
   defp wait_for_service_added(ref, expected_name, expected_type) do
     deadline = System.monotonic_time(:millisecond) + @receive_timeout
     do_wait_for_service_added(ref, expected_name, expected_type, deadline)
@@ -1114,6 +1205,9 @@ defmodule Zeroconf.Avahi.IntegrationTest do
       {^ref, {:service_added, %Instance{name: ^expected_name, type: ^expected_type} = instance}} ->
         instance
 
+      {^ref, marker} when marker in [:all_for_now, :done] ->
+        flunk("unexpected public batch marker on browse_services: #{inspect(marker)}")
+
       {^ref, {:error, %Error{} = err}} ->
         flunk("browse_services failed: #{inspect(err)}")
 
@@ -1125,35 +1219,61 @@ defmodule Zeroconf.Avahi.IntegrationTest do
     end
   end
 
-  defp wait_for_service_type_and_all_for_now(ref, expected_type) do
+  defp wait_for_service_type_added(ref, expected_type) do
     deadline = System.monotonic_time(:millisecond) + @receive_timeout
-    do_wait_for_service_type_and_all_for_now(ref, expected_type, false, false, deadline)
+    do_wait_for_service_type_added(ref, expected_type, deadline)
   end
 
-  defp do_wait_for_service_type_and_all_for_now(_ref, _type, true, true, _deadline), do: :ok
-
-  defp do_wait_for_service_type_and_all_for_now(ref, expected_type, found?, all_for_now?, dl) do
+  defp do_wait_for_service_type_added(ref, expected_type, dl) do
     remaining = max(dl - System.monotonic_time(:millisecond), 0)
 
     receive do
       {^ref, {:service_type_added, ^expected_type, "local", if_idx}}
       when is_integer(if_idx) and if_idx >= 0 ->
-        do_wait_for_service_type_and_all_for_now(ref, expected_type, true, all_for_now?, dl)
+        :ok
 
-      {^ref, :all_for_now} ->
-        do_wait_for_service_type_and_all_for_now(ref, expected_type, found?, true, dl)
+      {^ref, marker} when marker in [:all_for_now, :done] ->
+        flunk("unexpected public batch marker on browse_service_types: #{inspect(marker)}")
 
       {^ref, {:error, %Error{} = err}} ->
         flunk("browse_service_types failed: #{inspect(err)}")
 
       {^ref, _other} ->
-        do_wait_for_service_type_and_all_for_now(ref, expected_type, found?, all_for_now?, dl)
+        do_wait_for_service_type_added(ref, expected_type, dl)
     after
       remaining ->
-        flunk(
-          "timed out waiting for service type #{expected_type} and :all_for_now " <>
-            "(found=#{inspect(found?)}, all_for_now=#{inspect(all_for_now?)})"
-        )
+        flunk("timed out waiting for service type #{expected_type}")
+    end
+  end
+
+  defp wait_for_timeout_without_batch_markers(ref) do
+    _events = collect_events_until_timeout(ref)
+    :ok
+  end
+
+  defp collect_events_until_timeout(ref) do
+    deadline = System.monotonic_time(:millisecond) + @receive_timeout
+    do_collect_events_until_timeout(ref, [], deadline)
+  end
+
+  defp do_collect_events_until_timeout(ref, acc, deadline) do
+    remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+
+    receive do
+      {^ref, :timeout} ->
+        Enum.reverse(acc)
+
+      {^ref, marker} when marker in [:all_for_now, :done] ->
+        flunk("unexpected public batch marker before :timeout: #{inspect(marker)}")
+
+      {^ref, {:error, %Error{} = err}} ->
+        flunk("browser failed before :timeout: #{inspect(err)}")
+
+      {^ref, event} ->
+        do_collect_events_until_timeout(ref, [event | acc], deadline)
+    after
+      remaining ->
+        flunk("timed out waiting for {ref, :timeout}; got #{inspect(Enum.reverse(acc))}")
     end
   end
 
@@ -1171,6 +1291,9 @@ defmodule Zeroconf.Avahi.IntegrationTest do
         %Record{name: ^expected_name, type: ^expected_type, rdata: ^expected_rdata} = record}} ->
         record
 
+      {^ref, marker} when marker in [:all_for_now, :done] ->
+        flunk("unexpected public batch marker on watch_record: #{inspect(marker)}")
+
       {^ref, {:error, %Error{} = err}} ->
         flunk("watch_record failed: #{inspect(err)}")
 
@@ -1187,58 +1310,9 @@ defmodule Zeroconf.Avahi.IntegrationTest do
     do_wait_for_all_for_now(ref, deadline)
   end
 
-  defp collect_service_events_until_all_for_now(ref, tag, expected_name, expected_type) do
-    deadline = System.monotonic_time(:millisecond) + @receive_timeout
-
-    found =
-      do_collect_service_until_all_for_now(
-        ref,
-        tag,
-        expected_name,
-        expected_type,
-        [],
-        false,
-        deadline
-      )
-
-    drain_matching_service_events(ref, tag, expected_name, expected_type, found, 250)
-  end
-
-  defp do_collect_service_until_all_for_now(_ref, _tag, _name, _type, acc, true, _deadline)
-       when acc != [] do
-    Enum.reverse(acc)
-  end
-
-  defp do_collect_service_until_all_for_now(ref, tag, name, type, acc, all_for_now?, deadline) do
-    remaining = max(deadline - System.monotonic_time(:millisecond), 0)
-
-    receive do
-      {^ref, {^tag, %Instance{name: ^name, type: ^type} = instance}} ->
-        do_collect_service_until_all_for_now(
-          ref,
-          tag,
-          name,
-          type,
-          [instance | acc],
-          all_for_now?,
-          deadline
-        )
-
-      {^ref, :all_for_now} ->
-        do_collect_service_until_all_for_now(ref, tag, name, type, acc, true, deadline)
-
-      {^ref, {:error, %Error{} = err}} ->
-        flunk("browse_services failed: #{inspect(err)}")
-
-      {^ref, _other} ->
-        do_collect_service_until_all_for_now(ref, tag, name, type, acc, all_for_now?, deadline)
-    after
-      remaining ->
-        flunk(
-          "timed out waiting for #{inspect(tag)} for #{name} (#{type}) and :all_for_now " <>
-            "(found=#{inspect(length(acc))}, all_for_now=#{inspect(all_for_now?)})"
-        )
-    end
+  defp collect_service_additions(ref, expected_name, expected_type) do
+    first = wait_for_service_added(ref, expected_name, expected_type)
+    drain_matching_service_events(ref, :service_added, expected_name, expected_type, [first], 300)
   end
 
   defp collect_service_removals(ref, expected_name, expected_type, expected_interfaces) do
@@ -1302,6 +1376,9 @@ defmodule Zeroconf.Avahi.IntegrationTest do
     receive do
       {^ref, {^tag, %Instance{name: ^name, type: ^type} = instance}} ->
         drain_matching_service_events(ref, tag, name, type, acc ++ [instance], settle_ms)
+
+      {^ref, marker} when marker in [:all_for_now, :done] ->
+        flunk("unexpected public batch marker during settle window: #{inspect(marker)}")
 
       {^ref, {:error, %Error{} = err}} ->
         flunk("browse_services failed during settle window: #{inspect(err)}")
