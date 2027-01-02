@@ -72,7 +72,8 @@ defmodule Zeroconf.Avahi.Server do
           worker_pid: pid() | nil,
           worker_mon: reference() | nil,
           waiter: waiter(),
-          timer_ref: reference() | nil
+          timer_ref: reference() | nil,
+          deadline: deadline()
         }
 
   @type t :: %__MODULE__{
@@ -628,7 +629,8 @@ defmodule Zeroconf.Avahi.Server do
         {:start_register, token, _registration, _opts, caller_pid},
         %__MODULE__{connected?: false} = state
       ) do
-    reply_waiter({:async, effective_sink(state, caller_pid), token}, {:error, :disconnected})
+    waiter = {:async, effective_sink(state, caller_pid), token}
+    reply_pending_terminal(waiter, token, {:error, :disconnected})
     {:noreply, state}
   end
 
@@ -636,7 +638,8 @@ defmodule Zeroconf.Avahi.Server do
         {:start_watcher, token, _kind, _params, caller_pid},
         %__MODULE__{connected?: false} = state
       ) do
-    reply_waiter({:async, effective_sink(state, caller_pid), token}, {:error, :disconnected})
+    waiter = {:async, effective_sink(state, caller_pid), token}
+    reply_pending_terminal(waiter, token, {:error, :disconnected})
     {:noreply, state}
   end
 
@@ -644,7 +647,8 @@ defmodule Zeroconf.Avahi.Server do
         {:start_resolve_service_meta, token, _params, caller_pid},
         %__MODULE__{connected?: false} = state
       ) do
-    reply_waiter({:async, effective_sink(state, caller_pid), token}, {:error, :disconnected})
+    waiter = {:async, effective_sink(state, caller_pid), token}
+    reply_pending_terminal(waiter, token, {:error, :disconnected})
     {:noreply, state}
   end
 
@@ -652,7 +656,8 @@ defmodule Zeroconf.Avahi.Server do
         {:start_resolve_address, token, _params, caller_pid},
         %__MODULE__{connected?: false} = state
       ) do
-    reply_waiter({:async, effective_sink(state, caller_pid), token}, {:error, :disconnected})
+    waiter = {:async, effective_sink(state, caller_pid), token}
+    reply_pending_terminal(waiter, token, {:error, :disconnected})
     {:noreply, state}
   end
 
@@ -890,7 +895,7 @@ defmodule Zeroconf.Avahi.Server do
             start_service_resolver(state, prepare, deadline, waiter, token)
 
           {:error, reason} ->
-            reply_waiter(waiter, {:error, reason})
+            reply_pending_terminal(waiter, token, {:error, reason})
             {:noreply, state}
         end
     end
@@ -903,7 +908,7 @@ defmodule Zeroconf.Avahi.Server do
         {:noreply, state}
 
       :timeout ->
-        reply_waiter(waiter, {:error, :timeout})
+        reply_pending_terminal(waiter, token, {:error, :timeout})
         {:noreply, state}
 
       :ok ->
@@ -947,11 +952,11 @@ defmodule Zeroconf.Avahi.Server do
         {:noreply, next_state}
 
       {:aborted, :timeout, next_state} ->
-        reply_waiter(waiter, {:error, :timeout})
+        reply_pending_terminal(waiter, token, {:error, :timeout})
         {:noreply, next_state}
 
       {:error, reason, next_state} ->
-        reply_waiter(waiter, {:error, reason})
+        reply_pending_terminal(waiter, token, {:error, reason})
         {:noreply, next_state}
     end
   end
@@ -997,7 +1002,7 @@ defmodule Zeroconf.Avahi.Server do
             maybe_execute_resolve_address(state, call_key, cancel_token, call, deadline, waiter)
 
           {:error, reason} ->
-            reply_waiter(waiter, {:error, reason})
+            reply_pending_terminal(waiter, cancel_token, {:error, reason})
             {:noreply, state}
         end
     end
@@ -1010,7 +1015,7 @@ defmodule Zeroconf.Avahi.Server do
         {:noreply, state}
 
       :timeout ->
-        reply_waiter(waiter, {:error, :timeout})
+        reply_pending_terminal(waiter, cancel_token, {:error, :timeout})
         {:noreply, state}
 
       :ok ->
@@ -1022,7 +1027,7 @@ defmodule Zeroconf.Avahi.Server do
     if function_exported?(state.dbus, :start_call, 4) do
       execute_async_resolve_address(state, call_key, cancel_token, call, deadline, waiter)
     else
-      execute_sync_resolve_address(state, call_key, call, remaining_ms(deadline), waiter)
+      execute_sync_resolve_address(state, call_key, call, deadline, waiter)
     end
   end
 
@@ -1047,11 +1052,12 @@ defmodule Zeroconf.Avahi.Server do
       {:cancelled, froms} ->
         cancel_call_safe(state, call_ref)
         ack_cancel_froms(froms)
+        drain_and_ack_cancels(cancel_token)
         {:noreply, state}
 
       :timeout ->
         cancel_call_safe(state, call_ref)
-        reply_waiter(waiter, {:error, :timeout})
+        reply_pending_terminal(waiter, cancel_token, {:error, :timeout})
         {:noreply, state}
 
       :ok ->
@@ -1063,7 +1069,8 @@ defmodule Zeroconf.Avahi.Server do
           worker_pid: nil,
           worker_mon: nil,
           waiter: waiter,
-          timer_ref: timer_ref
+          timer_ref: timer_ref,
+          deadline: deadline
         }
 
         next_state = %{
@@ -1076,7 +1083,8 @@ defmodule Zeroconf.Avahi.Server do
     end
   end
 
-  defp execute_sync_resolve_address(state, token, call, timeout, waiter) do
+  defp execute_sync_resolve_address(state, token, call, deadline, waiter) do
+    timeout = remaining_ms(deadline)
     server_pid = self()
     dbus = state.dbus
     conn = state.conn
@@ -1095,7 +1103,8 @@ defmodule Zeroconf.Avahi.Server do
       worker_pid: worker_pid,
       worker_mon: worker_mon,
       waiter: waiter,
-      timer_ref: timer_ref
+      timer_ref: timer_ref,
+      deadline: deadline
     }
 
     next_state = %{
@@ -1127,12 +1136,8 @@ defmodule Zeroconf.Avahi.Server do
 
         case raw_reply do
           {:ok, body} ->
-            reply_pending_terminal(
-              entry.waiter,
-              waiter_token(entry.waiter),
-              Messages.decode_resolve_address_reply(body)
-            )
-
+            result = decode_resolve_address_within_deadline(body, entry.deadline)
+            reply_pending_terminal(entry.waiter, waiter_token(entry.waiter), result)
             cleaned
 
           {:error, :disconnected} ->
@@ -1150,6 +1155,14 @@ defmodule Zeroconf.Avahi.Server do
             reply_pending_terminal(entry.waiter, waiter_token(entry.waiter), {:error, reason})
             cleaned
         end
+    end
+  end
+
+  defp decode_resolve_address_within_deadline(body, deadline) do
+    if deadline_expired?(deadline) do
+      {:error, :timeout}
+    else
+      Messages.decode_resolve_address_reply(body)
     end
   end
 
@@ -1291,7 +1304,7 @@ defmodule Zeroconf.Avahi.Server do
             create_entry_group(state, reg_ctx)
 
           {:error, reason} ->
-            reply_waiter(waiter, {:error, reason})
+            reply_pending_terminal(waiter, token, {:error, reason})
             {:noreply, state}
         end
     end
@@ -1324,7 +1337,7 @@ defmodule Zeroconf.Avahi.Server do
         {:noreply, state}
 
       :timeout ->
-        reply_waiter(reg_ctx.waiter, {:error, :timeout})
+        reply_pending_terminal(reg_ctx.waiter, reg_ctx.token, {:error, :timeout})
         {:noreply, state}
 
       :ok ->
@@ -1759,7 +1772,11 @@ defmodule Zeroconf.Avahi.Server do
     case Map.fetch(state.handles, handle_id) do
       {:ok, %{machine: %EntryGroup{phase: :freed}} = entry} ->
         cancel_timer_safe(entry.timer_ref)
-        reply_pending_terminal(entry.waiter, entry.token, {:error, :cancelled})
+
+        if entry.waiter != nil do
+          reply_pending_terminal(entry.waiter, entry.token, {:error, :cancelled})
+        end
+
         delete_handle(state, entry)
 
       _other ->
@@ -1976,7 +1993,18 @@ defmodule Zeroconf.Avahi.Server do
        ) do
     cancel_timer_safe(entry.timer_ref)
     {next_machine, actions} = EntryGroup.step(machine, :cancel)
-    updated = put_entry(state, %{entry | waiter: nil, timer_ref: nil, machine: next_machine})
+    cleared = clear_entry_token(state, entry)
+
+    updated =
+      put_entry(cleared, %{
+        entry
+        | waiter: nil,
+          timer_ref: nil,
+          token: nil,
+          deadline: :infinity,
+          machine: next_machine
+      })
+
     next_state = run_entry_group_actions(updated, handle_id, actions)
 
     if notify_waiter? do
@@ -2000,7 +2028,18 @@ defmodule Zeroconf.Avahi.Server do
   defp timeout_handle_entry(state, %{kind: :entry_group, id: handle_id, machine: machine} = entry) do
     cancel_timer_safe(entry.timer_ref)
     {next_machine, actions} = EntryGroup.step(machine, :cancel)
-    updated = put_entry(state, %{entry | waiter: nil, timer_ref: nil, machine: next_machine})
+    cleared = clear_entry_token(state, entry)
+
+    updated =
+      put_entry(cleared, %{
+        entry
+        | waiter: nil,
+          timer_ref: nil,
+          token: nil,
+          deadline: :infinity,
+          machine: next_machine
+      })
+
     next_state = run_entry_group_actions(updated, handle_id, actions)
     reply_pending_terminal(entry.waiter, entry.token, {:error, :timeout})
     next_state
@@ -2014,14 +2053,8 @@ defmodule Zeroconf.Avahi.Server do
   end
 
   defp free_and_delete_handle(state, entry) do
-    state_no_match = detach_match_ref(state, entry)
-    deleted = delete_handle(state_no_match, entry)
-
-    if deleted.connected? and deleted.conn != nil do
-      best_effort_free(deleted, entry.interface, entry.path)
-    else
-      deleted
-    end
+    deleted = delete_handle(state, entry)
+    rollback_prepared(deleted, entry.interface, entry.path, entry.match_ref)
   end
 
   defp disconnect_state(%__MODULE__{connected?: false} = state, _reason, _free_on_bus?),
