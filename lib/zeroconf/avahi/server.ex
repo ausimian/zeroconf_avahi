@@ -1853,6 +1853,24 @@ defmodule Zeroconf.Avahi.Server do
   end
 
   defp add_for_record_update(state, entry, old_spec, new_spec, deadline, waiter, token) do
+    case check_setup_aborted(token, deadline) do
+      :ok ->
+        do_add_for_record_update(state, entry, old_spec, new_spec, deadline, waiter, token)
+
+      abort_reason ->
+        abort_record_update_to_rollback(
+          state,
+          entry,
+          old_spec,
+          new_spec,
+          waiter,
+          token,
+          abort_reason
+        )
+    end
+  end
+
+  defp do_add_for_record_update(state, entry, old_spec, new_spec, deadline, waiter, token) do
     call_timeout = bounded_call_timeout(state.call_timeout, deadline)
     add_call = Messages.add_record(entry.path, new_spec)
 
@@ -1884,6 +1902,24 @@ defmodule Zeroconf.Avahi.Server do
   end
 
   defp commit_for_record_update(state, entry, old_spec, new_spec, deadline, waiter, token) do
+    case check_setup_aborted(token, deadline) do
+      :ok ->
+        do_commit_for_record_update(state, entry, old_spec, new_spec, deadline, waiter, token)
+
+      abort_reason ->
+        abort_record_update_to_rollback(
+          state,
+          entry,
+          old_spec,
+          new_spec,
+          waiter,
+          token,
+          abort_reason
+        )
+    end
+  end
+
+  defp do_commit_for_record_update(state, entry, old_spec, new_spec, deadline, waiter, token) do
     call_timeout = bounded_call_timeout(state.call_timeout, deadline)
     commit_call = Messages.entry_group_commit(entry.path)
 
@@ -1916,17 +1952,6 @@ defmodule Zeroconf.Avahi.Server do
 
   defp arm_record_update(state, entry, old_spec, new_spec, deadline, waiter, token) do
     case check_setup_aborted(token, deadline) do
-      {:cancelled, froms} ->
-        ack_cancel_froms(froms)
-        drain_and_ack_cancels(token)
-
-        {:noreply, begin_record_update_rollback(state, entry, old_spec, new_spec, nil, nil, nil)}
-
-      :timeout ->
-        reply_pending_terminal(waiter, token, {:error, :timeout})
-
-        {:noreply, begin_record_update_rollback(state, entry, old_spec, new_spec, nil, nil, nil)}
-
       :ok ->
         timer_ref = maybe_start_timer(entry.id, remaining_ms(deadline))
 
@@ -1948,7 +1973,37 @@ defmodule Zeroconf.Avahi.Server do
 
         next_state = state |> put_entry(updated_entry) |> put_entry_token(token, entry.id)
         {:noreply, next_state}
+
+      abort_reason ->
+        abort_record_update_to_rollback(
+          state,
+          entry,
+          old_spec,
+          new_spec,
+          waiter,
+          token,
+          abort_reason
+        )
     end
+  end
+
+  defp abort_record_update_to_rollback(
+         state,
+         entry,
+         old_spec,
+         new_spec,
+         _waiter,
+         token,
+         {:cancelled, froms}
+       ) do
+    ack_cancel_froms(froms)
+    drain_and_ack_cancels(token)
+    {:noreply, begin_record_update_rollback(state, entry, old_spec, new_spec, nil, nil, nil)}
+  end
+
+  defp abort_record_update_to_rollback(state, entry, old_spec, new_spec, waiter, token, :timeout) do
+    reply_pending_terminal(waiter, token, {:error, :timeout})
+    {:noreply, begin_record_update_rollback(state, entry, old_spec, new_spec, nil, nil, nil)}
   end
 
   defp apply_record_update_signal(state, entry, %{phase: :updating} = upd, :established, _error) do
