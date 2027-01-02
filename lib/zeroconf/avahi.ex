@@ -49,6 +49,19 @@ defmodule Zeroconf.Avahi do
   > `enable-wide-area=no`, both `flags = 0` and `flags = 2` resolve loopback via
   > mDNS only when loopback is published and not excluded by daemon interface
   > filters (such as `allow-interfaces`).
+
+  ## Host Address Resolution (`watch_host/3`)
+
+  `watch_host/3` uses Avahi `RecordBrowser` objects instead of
+  `HostNameResolver` so that every matching address record on each interface is
+  enumerated rather than a single daemon-selected address:
+
+    * `family: :inet` opens one `RecordBrowser` for `IN` `A` records.
+    * `family: :inet6` opens one `RecordBrowser` for `IN` `AAAA` records.
+    * `family: :any` coordinates two `RecordBrowser`s (`A` and `AAAA`) under a
+      single handle, emitting `:all_for_now` only once both browsers have
+      reported `AllForNow`, retiring both on terminal failure, and freeing both
+      on cancellation, timeout, or owner exit.
   """
 
   @behaviour Zeroconf.Backend
@@ -67,7 +80,7 @@ defmodule Zeroconf.Avahi do
   alias Zeroconf.Avahi.Codec.Flags
   alias Zeroconf.Avahi.DBus.Rebus, as: RebusTransport
   alias Zeroconf.Avahi.Server
-  alias Zeroconf.Codec.Txt
+  alias Zeroconf.Codec.{Rdata, Txt}
   alias Zeroconf.{Error, Instance, Record, Service}
 
   @init_opt_keys [:dbus, :dbus_opts, :call_timeout, :max_retries, :watch_daemon]
@@ -80,15 +93,31 @@ defmodule Zeroconf.Avahi do
 
   @type deadline :: integer() | :infinity
 
+  @type host_rr_type :: :a | :aaaa
+
+  @type host_watch_group :: %{
+          children: %{optional(Server.handle_id()) => host_rr_type()},
+          pending_all_for_now: MapSet.t(Server.handle_id())
+        }
+
+  @type pending_host_watch :: %{
+          pending_children: %{optional(pending_token()) => host_rr_type()},
+          started_children: %{optional(Server.handle_id()) => host_rr_type()},
+          buffered_events: [{Server.handle_id(), term()}]
+        }
+
+  @type watcher_kind ::
+          :service_browser
+          | :service_type_browser
+          | :domain_browser
+          | :record_browser
+
   @type handle_kind ::
           :service
           | :alias
           | :record
-          | :service_browser
-          | :service_type_browser
-          | :domain_browser
-          | :record_browser
-          | :host_name_resolver
+          | watcher_kind()
+          | {:host_watch, host_watch_group()}
 
   @type pending_token :: reference()
 
@@ -96,7 +125,8 @@ defmodule Zeroconf.Avahi do
           {:register_service, String.t()}
           | :register_alias
           | :register_record
-          | {:watcher, handle_kind()}
+          | {:watcher, watcher_kind()}
+          | {:host_watch, pending_host_watch()}
           | :resolve_service_meta
           | :resolve_address
 
@@ -110,14 +140,20 @@ defmodule Zeroconf.Avahi do
           server: pid(),
           call_timeout: timeout(),
           active_handles: %{optional(Server.handle_id()) => handle_kind()},
-          pending: %{optional(pending_token()) => pending_entry()}
+          host_children: %{optional(Server.handle_id()) => Server.handle_id()},
+          pending: %{optional(pending_token()) => pending_entry()},
+          pending_child_tokens: %{optional(pending_token()) => pending_token()},
+          pending_host_handles: %{optional(Server.handle_id()) => pending_token()}
         }
 
   defstruct [
     :server,
     call_timeout: @default_call_timeout,
     active_handles: %{},
-    pending: %{}
+    host_children: %{},
+    pending: %{},
+    pending_child_tokens: %{},
+    pending_host_handles: %{}
   ]
 
   # ---------------------------------------------------------------------------
@@ -401,16 +437,32 @@ defmodule Zeroconf.Avahi do
   @impl Zeroconf.Backend
   def watch_host(hostname, opts, %__MODULE__{} = state) do
     family = Keyword.get(opts, :family, :any)
+    deadline = call_deadline(opts, state.call_timeout)
 
-    params = %{
-      interface: Flags.interface_from_index(Keyword.get(opts, :interface_index, 0)),
-      protocol: Flags.proto_unspec(),
-      name: hostname,
-      aprotocol: Flags.proto_from_family(family),
-      flags: 0
-    }
+    case host_watch_rr_types(family) do
+      {:ok, rr_types} ->
+        do_watch_host(state, hostname, opts, rr_types, deadline)
 
-    start_watcher(state, :host_name_resolver, params, opts)
+      {:error, reason} ->
+        {:error, to_error(reason), state}
+    end
+  end
+
+  defp do_watch_host(state, hostname, opts, rr_types, deadline) do
+    if deadline_expired?(deadline) do
+      {:error, to_error(:timeout), state}
+    else
+      base_params = %{
+        interface: Flags.interface_from_index(Keyword.get(opts, :interface_index, 0)),
+        protocol: Flags.proto_unspec(),
+        name: hostname,
+        class: Flags.dns_class_in(),
+        flags: 0,
+        deadline: deadline
+      }
+
+      start_host_watch(state, rr_types, base_params, deadline)
+    end
   end
 
   @impl Zeroconf.Backend
@@ -467,8 +519,25 @@ defmodule Zeroconf.Avahi do
   @impl Zeroconf.Backend
   def cancel(handle_id, %__MODULE__{} = state) do
     gen_timeout = call_timeout_with_grace(state.call_timeout)
-    _ = safe_call(fn -> Server.cancel(state.server, handle_id, gen_timeout) end)
-    {:ok, delete_handle(state, handle_id)}
+
+    case Map.fetch(state.active_handles, handle_id) do
+      {:ok, {:host_watch, %{children: children}}} ->
+        cancel_server_handles(state.server, Map.keys(children), gen_timeout)
+        {:ok, delete_host_watch(state, handle_id, children)}
+
+      _other ->
+        cancel_server_handle(state.server, handle_id, gen_timeout)
+        {:ok, delete_handle(state, handle_id)}
+    end
+  end
+
+  defp cancel_server_handles(server, child_ids, gen_timeout) do
+    Enum.each(child_ids, &cancel_server_handle(server, &1, gen_timeout))
+  end
+
+  defp cancel_server_handle(server, handle_id, gen_timeout) do
+    _ = safe_call(fn -> Server.cancel(server, handle_id, gen_timeout) end)
+    :ok
   end
 
   @impl Zeroconf.Backend
@@ -479,8 +548,8 @@ defmodule Zeroconf.Avahi do
 
       {entry, next_pending} ->
         cancel_timer_safe(entry.timer_ref)
-        :ok = Server.cancel_pending_async(state.server, token)
-        {:retired, %{state | pending: next_pending}}
+        next_state = cancel_pending_entry(%{state | pending: next_pending}, token, entry)
+        {:retired, next_state}
     end
   end
 
@@ -488,13 +557,13 @@ defmodule Zeroconf.Avahi do
   def handle_info({:avahi_disconnected, reason}, %__MODULE__{} = state) do
     cancel_all_pending_timers(state.pending)
     events = disconnect_events(state.active_handles, reason)
-    {:stop, {:disconnected, reason}, events, %{state | active_handles: %{}, pending: %{}}}
+    {:stop, {:disconnected, reason}, events, clear_all_state(state)}
   end
 
   def handle_info({:EXIT, server_pid, reason}, %__MODULE__{server: server_pid} = state) do
     cancel_all_pending_timers(state.pending)
     events = disconnect_events(state.active_handles, reason)
-    {:stop, {:disconnected, reason}, events, %{state | active_handles: %{}, pending: %{}}}
+    {:stop, {:disconnected, reason}, events, clear_all_state(state)}
   end
 
   def handle_info({:avahi_pending_timeout, token}, %__MODULE__{} = state) do
@@ -502,41 +571,29 @@ defmodule Zeroconf.Avahi do
       {nil, _pending} ->
         {:ok, [], state}
 
-      {_entry, next_pending} ->
-        :ok = Server.cancel_pending_async(state.server, token)
-
-        {:ok, [{:pending_reply, token, {:error, to_error(:timeout)}}],
-         %{state | pending: next_pending}}
+      {entry, next_pending} ->
+        next_state = cancel_pending_entry(%{state | pending: next_pending}, token, entry)
+        {:ok, [{:pending_reply, token, {:error, to_error(:timeout)}}], next_state}
     end
   end
 
   def handle_info({:avahi_pending_reply, token, raw_result}, %__MODULE__{} = state) do
-    case Map.pop(state.pending, token) do
-      {nil, _pending} ->
-        maybe_cancel_late_handle(state, raw_result)
-        {:ok, [], state}
+    case Map.pop(state.pending_child_tokens, token) do
+      {public_token, next_child_tokens} when public_token != nil ->
+        handle_host_watch_child_reply(
+          %{state | pending_child_tokens: next_child_tokens},
+          public_token,
+          token,
+          raw_result
+        )
 
-      {entry, next_pending} ->
-        cancel_timer_safe(entry.timer_ref)
-        next_state = %{state | pending: next_pending}
-
-        if not match?({:error, _}, raw_result) and deadline_expired?(entry.deadline) do
-          maybe_cancel_late_handle(next_state, raw_result)
-          {:ok, [{:pending_reply, token, {:error, to_error(:timeout)}}], next_state}
-        else
-          translate_pending_reply(next_state, token, entry.kind, raw_result)
-        end
+      {nil, _child_tokens} ->
+        handle_direct_pending_reply(state, token, raw_result)
     end
   end
 
   def handle_info({:avahi_event, handle_id, raw_event}, %__MODULE__{} = state) do
-    case Map.fetch(state.active_handles, handle_id) do
-      {:ok, kind} ->
-        translate_handle_event(state, handle_id, kind, raw_event)
-
-      :error ->
-        {:ok, [], state}
-    end
+    handle_avahi_event(state, handle_id, raw_event)
   end
 
   def handle_info(_msg, %__MODULE__{} = state) do
@@ -625,6 +682,127 @@ defmodule Zeroconf.Avahi do
     {:ok, [{:pending_reply, token, {:error, to_error(reason)}}], state}
   end
 
+  defp handle_direct_pending_reply(state, token, raw_result) do
+    case Map.pop(state.pending, token) do
+      {nil, _pending} ->
+        maybe_cancel_late_handle(state, raw_result)
+        {:ok, [], state}
+
+      {entry, next_pending} ->
+        cancel_timer_safe(entry.timer_ref)
+        next_state = %{state | pending: next_pending}
+
+        if not match?({:error, _}, raw_result) and deadline_expired?(entry.deadline) do
+          maybe_cancel_late_handle(next_state, raw_result)
+          {:ok, [{:pending_reply, token, {:error, to_error(:timeout)}}], next_state}
+        else
+          translate_pending_reply(next_state, token, entry.kind, raw_result)
+        end
+    end
+  end
+
+  defp handle_host_watch_child_reply(state, public_token, child_token, raw_result) do
+    case Map.fetch(state.pending, public_token) do
+      {:ok, %{kind: {:host_watch, hw}} = entry} ->
+        {rr_type, remaining_pending} = Map.pop!(hw.pending_children, child_token)
+        next_hw = %{hw | pending_children: remaining_pending}
+        apply_host_watch_child_reply(state, public_token, entry, next_hw, rr_type, raw_result)
+
+      :error ->
+        maybe_cancel_late_handle(state, raw_result)
+        {:ok, [], state}
+    end
+  end
+
+  defp apply_host_watch_child_reply(state, public_token, entry, hw, _rr_type, {:error, reason}) do
+    cancel_timer_safe(entry.timer_ref)
+
+    next_state =
+      %{state | pending: Map.delete(state.pending, public_token)}
+      |> cleanup_pending_host_watch(hw)
+
+    {:ok, [{:pending_reply, public_token, {:error, to_error(reason)}}], next_state}
+  end
+
+  defp apply_host_watch_child_reply(
+         state,
+         public_token,
+         entry,
+         hw,
+         rr_type,
+         {:ok, child_handle_id}
+       ) do
+    if deadline_expired?(entry.deadline) do
+      cancel_timer_safe(entry.timer_ref)
+      :ok = Server.cancel_async(state.server, child_handle_id)
+
+      next_state =
+        %{state | pending: Map.delete(state.pending, public_token)}
+        |> cleanup_pending_host_watch(hw)
+
+      {:ok, [{:pending_reply, public_token, {:error, to_error(:timeout)}}], next_state}
+    else
+      started_children = Map.put(hw.started_children, child_handle_id, rr_type)
+
+      if map_size(hw.pending_children) > 0 do
+        next_entry = %{entry | kind: {:host_watch, %{hw | started_children: started_children}}}
+
+        next_state = %{
+          state
+          | pending: Map.put(state.pending, public_token, next_entry),
+            pending_host_handles:
+              Map.put(state.pending_host_handles, child_handle_id, public_token)
+        }
+
+        {:ok, [], next_state}
+      else
+        activate_host_watch(state, public_token, entry, started_children, hw.buffered_events)
+      end
+    end
+  end
+
+  defp activate_host_watch(state, public_token, entry, started_children, buffered_events) do
+    cancel_timer_safe(entry.timer_ref)
+    child_ids = Map.keys(started_children)
+    public_handle_id = Enum.min(child_ids)
+
+    group = %{
+      children: started_children,
+      pending_all_for_now: MapSet.new(child_ids)
+    }
+
+    next_host_children =
+      Enum.reduce(child_ids, state.host_children, fn id, acc ->
+        Map.put(acc, id, public_handle_id)
+      end)
+
+    activated_state = %{
+      state
+      | pending: Map.delete(state.pending, public_token),
+        pending_host_handles: Map.drop(state.pending_host_handles, child_ids),
+        active_handles: Map.put(state.active_handles, public_handle_id, {:host_watch, group}),
+        host_children: next_host_children
+    }
+
+    {replayed_events, final_state} =
+      replay_host_watch_events(activated_state, Enum.reverse(buffered_events))
+
+    {:ok, [{:pending_reply, public_token, {:handle, public_handle_id}} | replayed_events],
+     final_state}
+  end
+
+  defp replay_host_watch_events(state, []), do: {[], state}
+
+  defp replay_host_watch_events(state, events) do
+    {rev_out, final_state} =
+      Enum.reduce(events, {[], state}, fn {child_id, raw_event}, {acc, st} ->
+        {:ok, emitted, next_st} = handle_avahi_event(st, child_id, raw_event)
+        {Enum.reverse(emitted, acc), next_st}
+      end)
+
+    {Enum.reverse(rev_out), final_state}
+  end
+
   defp maybe_cancel_late_handle(state, {:ok, handle_id, _registration}) do
     cancel_inactive_handle(state, handle_id)
   end
@@ -636,11 +814,56 @@ defmodule Zeroconf.Avahi do
   defp maybe_cancel_late_handle(_state, _other), do: :ok
 
   defp cancel_inactive_handle(state, handle_id) do
-    if not Map.has_key?(state.active_handles, handle_id) do
+    if not active_server_handle?(state, handle_id) do
       :ok = Server.cancel_async(state.server, handle_id)
     end
 
     :ok
+  end
+
+  defp active_server_handle?(state, handle_id) do
+    Map.has_key?(state.active_handles, handle_id) or
+      Map.has_key?(state.host_children, handle_id) or
+      Map.has_key?(state.pending_host_handles, handle_id)
+  end
+
+  defp cancel_pending_entry(state, _token, %{kind: {:host_watch, hw}}) do
+    cleanup_pending_host_watch(state, hw)
+  end
+
+  defp cancel_pending_entry(state, token, _entry) do
+    :ok = Server.cancel_pending_async(state.server, token)
+    state
+  end
+
+  defp cleanup_pending_host_watch(state, hw) do
+    pending_tokens = Map.keys(hw.pending_children)
+    started_ids = Map.keys(hw.started_children)
+
+    Enum.each(pending_tokens, fn child_token ->
+      :ok = Server.cancel_pending_async(state.server, child_token)
+    end)
+
+    Enum.each(started_ids, fn child_id ->
+      :ok = Server.cancel_async(state.server, child_id)
+    end)
+
+    %{
+      state
+      | pending_child_tokens: Map.drop(state.pending_child_tokens, pending_tokens),
+        pending_host_handles: Map.drop(state.pending_host_handles, started_ids)
+    }
+  end
+
+  defp clear_all_state(state) do
+    %{
+      state
+      | active_handles: %{},
+        host_children: %{},
+        pending: %{},
+        pending_child_tokens: %{},
+        pending_host_handles: %{}
+    }
   end
 
   defp put_pending(state, token, kind, deadline, timer_grace) do
@@ -665,6 +888,133 @@ defmodule Zeroconf.Avahi do
 
   defp cancel_all_pending_timers(pending) do
     Enum.each(pending, fn {_token, entry} -> cancel_timer_safe(entry.timer_ref) end)
+  end
+
+  defp handle_avahi_event(state, handle_id, raw_event) do
+    cond do
+      Map.has_key?(state.host_children, handle_id) ->
+        public_handle_id = Map.fetch!(state.host_children, handle_id)
+        {:host_watch, group} = Map.fetch!(state.active_handles, public_handle_id)
+        translate_host_watch_event(state, public_handle_id, handle_id, group, raw_event)
+
+      Map.has_key?(state.pending_host_handles, handle_id) ->
+        public_token = Map.fetch!(state.pending_host_handles, handle_id)
+        handle_pending_host_watch_event(state, public_token, handle_id, raw_event)
+
+      Map.has_key?(state.active_handles, handle_id) ->
+        kind = Map.fetch!(state.active_handles, handle_id)
+        translate_handle_event(state, handle_id, kind, raw_event)
+
+      true ->
+        {:ok, [], state}
+    end
+  end
+
+  defp handle_pending_host_watch_event(state, public_token, child_id, {:error, reason}) do
+    case Map.pop(state.pending, public_token) do
+      {%{kind: {:host_watch, hw}} = entry, next_pending} ->
+        cancel_timer_safe(entry.timer_ref)
+        remaining_hw = %{hw | started_children: Map.delete(hw.started_children, child_id)}
+
+        next_state =
+          %{
+            state
+            | pending: next_pending,
+              pending_host_handles: Map.delete(state.pending_host_handles, child_id)
+          }
+          |> cleanup_pending_host_watch(remaining_hw)
+
+        {:ok, [{:pending_reply, public_token, {:error, to_error(reason)}}], next_state}
+
+      {nil, _pending} ->
+        {:ok, [], state}
+    end
+  end
+
+  defp handle_pending_host_watch_event(state, public_token, child_id, {:item_new, _} = raw_event) do
+    buffer_pending_host_event(state, public_token, child_id, raw_event)
+  end
+
+  defp handle_pending_host_watch_event(
+         state,
+         public_token,
+         child_id,
+         {:item_remove, _} = raw_event
+       ) do
+    buffer_pending_host_event(state, public_token, child_id, raw_event)
+  end
+
+  defp handle_pending_host_watch_event(state, public_token, child_id, :all_for_now) do
+    buffer_pending_host_event(state, public_token, child_id, :all_for_now)
+  end
+
+  defp handle_pending_host_watch_event(state, _public_token, _child_id, _ignored) do
+    {:ok, [], state}
+  end
+
+  defp buffer_pending_host_event(state, public_token, child_id, raw_event) do
+    case Map.fetch(state.pending, public_token) do
+      {:ok, %{kind: {:host_watch, hw}} = entry} ->
+        next_hw = %{hw | buffered_events: [{child_id, raw_event} | hw.buffered_events]}
+        next_entry = %{entry | kind: {:host_watch, next_hw}}
+        {:ok, [], %{state | pending: Map.put(state.pending, public_token, next_entry)}}
+
+      :error ->
+        {:ok, [], state}
+    end
+  end
+
+  defp translate_host_watch_event(state, public_handle_id, child_id, group, {:error, reason}) do
+    Enum.each(Map.keys(group.children), fn other_id ->
+      if other_id != child_id do
+        :ok = Server.cancel_async(state.server, other_id)
+      end
+    end)
+
+    err = to_error(reason)
+    next_state = delete_host_watch(state, public_handle_id, group.children)
+    {:ok, [{:terminal_event, public_handle_id, {:error, err}}], next_state}
+  end
+
+  defp translate_host_watch_event(state, public_handle_id, child_id, group, {:item_new, item}) do
+    emit_host_address_event(state, public_handle_id, child_id, group, :address_added, item)
+  end
+
+  defp translate_host_watch_event(state, public_handle_id, child_id, group, {:item_remove, item}) do
+    emit_host_address_event(state, public_handle_id, child_id, group, :address_removed, item)
+  end
+
+  defp translate_host_watch_event(state, public_handle_id, child_id, group, :all_for_now) do
+    if MapSet.member?(group.pending_all_for_now, child_id) do
+      remaining = MapSet.delete(group.pending_all_for_now, child_id)
+      next_group = %{group | pending_all_for_now: remaining}
+      next_state = put_handle(state, public_handle_id, {:host_watch, next_group})
+
+      if MapSet.size(remaining) == 0 do
+        {:ok, [{:event, public_handle_id, :all_for_now}], next_state}
+      else
+        {:ok, [], next_state}
+      end
+    else
+      {:ok, [], state}
+    end
+  end
+
+  defp translate_host_watch_event(state, _public_handle_id, _child_id, _group, _ignored) do
+    {:ok, [], state}
+  end
+
+  defp emit_host_address_event(state, public_handle_id, child_id, group, tag, item) do
+    rr_type = Map.fetch!(group.children, child_id)
+
+    case decode_host_address(rr_type, item) do
+      {:ok, ip} ->
+        event = {tag, ip, Flags.index_from_interface(item.interface)}
+        {:ok, [{:event, public_handle_id, event}], state}
+
+      :error ->
+        {:ok, [], state}
+    end
   end
 
   defp translate_handle_event(state, handle_id, _kind, {:error, reason}) do
@@ -732,17 +1082,6 @@ defmodule Zeroconf.Avahi do
     end
   end
 
-  defp translate_handle_event(state, handle_id, :host_name_resolver, {:found, found}) do
-    case parse_ip(found.address) do
-      {:ok, ip} ->
-        event = {:address_added, ip, Flags.index_from_interface(found.interface)}
-        {:ok, [{:event, handle_id, event}], state}
-
-      :error ->
-        {:ok, [], state}
-    end
-  end
-
   defp translate_handle_event(state, handle_id, _kind, :all_for_now) do
     {:ok, [{:event, handle_id, :all_for_now}], state}
   end
@@ -766,6 +1105,55 @@ defmodule Zeroconf.Avahi do
       {:pending, token, put_pending(state, token, {:watcher, kind}, deadline, 0)}
     end
   end
+
+  defp start_host_watch(state, rr_types, base_params, deadline) do
+    public_token = make_ref()
+
+    {pending_children, next_child_tokens} =
+      Enum.reduce(rr_types, {%{}, state.pending_child_tokens}, fn rr_type,
+                                                                  {children, child_map} ->
+        child_token = make_ref()
+        params = Map.put(base_params, :type, host_rr_type_code(rr_type))
+        :ok = Server.start_watcher(state.server, child_token, :record_browser, params)
+        {Map.put(children, child_token, rr_type), Map.put(child_map, child_token, public_token)}
+      end)
+
+    hw = %{
+      pending_children: pending_children,
+      started_children: %{},
+      buffered_events: []
+    }
+
+    next_state =
+      %{state | pending_child_tokens: next_child_tokens}
+      |> put_pending(public_token, {:host_watch, hw}, deadline, 0)
+
+    {:pending, public_token, next_state}
+  end
+
+  defp host_watch_rr_types(:inet), do: {:ok, [:a]}
+  defp host_watch_rr_types(:inet6), do: {:ok, [:aaaa]}
+  defp host_watch_rr_types(:any), do: {:ok, [:a, :aaaa]}
+  defp host_watch_rr_types(other), do: {:error, {:invalid_option, {:family, other}}}
+
+  defp host_rr_type_code(:a), do: Flags.dns_type_a()
+  defp host_rr_type_code(:aaaa), do: Flags.dns_type_aaaa()
+
+  defp decode_host_address(:a, %{class: 1, type: 1, rdata: rdata}) do
+    case Rdata.decode_a(rdata) do
+      {:ok, ip} -> {:ok, ip}
+      {:error, _} -> :error
+    end
+  end
+
+  defp decode_host_address(:aaaa, %{class: 1, type: 28, rdata: rdata}) do
+    case Rdata.decode_aaaa(rdata) do
+      {:ok, ip} -> {:ok, ip}
+      {:error, _} -> :error
+    end
+  end
+
+  defp decode_host_address(_rr_type, _item), do: :error
 
   defp now_ms, do: :erlang.monotonic_time(:millisecond)
 
@@ -815,6 +1203,14 @@ defmodule Zeroconf.Avahi do
 
   defp delete_handle(state, handle_id) do
     %{state | active_handles: Map.delete(state.active_handles, handle_id)}
+  end
+
+  defp delete_host_watch(state, public_handle_id, children) do
+    %{
+      state
+      | active_handles: Map.delete(state.active_handles, public_handle_id),
+        host_children: Map.drop(state.host_children, Map.keys(children))
+    }
   end
 
   defp disconnect_events(active_handles, reason) do
@@ -887,15 +1283,6 @@ defmodule Zeroconf.Avahi do
   defp reverse_lookup_flags({0, 0, 0, 0, 0, 0, 0, 1}), do: 0
   defp reverse_lookup_flags({h1, _, _, _, _, _, _, _}) when h1 in 0xFE80..0xFEBF, do: 0
   defp reverse_lookup_flags(_ip), do: Flags.lookup_flags(use_multicast: true)
-
-  defp parse_ip(addr) when is_binary(addr) do
-    case :inet.parse_strict_address(String.to_charlist(addr)) do
-      {:ok, ip} -> {:ok, ip}
-      {:error, _} -> :error
-    end
-  end
-
-  defp parse_ip(_other), do: :error
 
   defp validate_keyword_list(opts, key) do
     if Keyword.keyword?(opts),

@@ -5,7 +5,7 @@ defmodule Zeroconf.Avahi.IntegrationTest do
 
   alias Zeroconf.Avahi.Codec.{Flags, Messages}
   alias Zeroconf.Avahi.DBus.Rebus, as: RebusTransport
-  alias Zeroconf.Codec.Txt
+  alias Zeroconf.Codec.{Rdata, Txt}
   alias Zeroconf.{Error, Instance, Record, Service}
 
   @receive_timeout 5_000
@@ -407,6 +407,281 @@ defmodule Zeroconf.Avahi.IntegrationTest do
 
       assert :ok = Zeroconf.cancel(zc, ref3)
     end
+
+    test "resolve_host/3 with family: :any returns union of IPv4 and IPv6 matching raw query_record sets" do
+      zc = start_zeroconf(backend: Zeroconf.Avahi)
+      token = unique_token()
+      {host_name, _host_ip, if_idx} = discover_local_host(zc, token)
+
+      # 1. Verify the daemon's own host record on `if_idx` matches raw A ∪ AAAA query_record sets.
+      host_raw_a = query_ip_set(zc, host_name, :a, if_idx)
+      host_raw_aaaa = query_ip_set(zc, host_name, :aaaa, if_idx)
+
+      host_resolved_any =
+        zc
+        |> Zeroconf.resolve_host(host_name,
+          family: :any,
+          interface_index: if_idx,
+          timeout: 1_500
+        )
+        |> MapSet.new()
+
+      assert MapSet.size(host_raw_a) >= 1
+      assert host_resolved_any == MapSet.union(host_raw_a, host_raw_aaaa)
+
+      # 2. Publish explicit dual-stack A + AAAA records on `if_idx` and verify :inet, :inet6,
+      #    :any, watch_host :all_for_now, and resolve_service/3 all return the full union.
+      dual_host = "zc-dual-#{token}.local"
+      ip4 = {192, 0, 2, 101}
+      ip6 = {0x2001, 0x0DB8, 0, 0, 0, 0, 0, 0x0101}
+      {:ok, rdata4} = Rdata.encode_a(ip4)
+      {:ok, rdata6} = Rdata.encode_aaaa(ip6)
+
+      assert {:ok, ref_a} =
+               Zeroconf.register_record(
+                 zc,
+                 %Record{
+                   name: dual_host,
+                   type: :a,
+                   rdata: rdata4,
+                   ttl: 120,
+                   interface_index: if_idx
+                 },
+                 shared: true
+               )
+
+      assert {:ok, ref_aaaa} =
+               Zeroconf.register_record(
+                 zc,
+                 %Record{
+                   name: dual_host,
+                   type: :aaaa,
+                   rdata: rdata6,
+                   ttl: 120,
+                   interface_index: if_idx
+                 },
+                 shared: true
+               )
+
+      raw_a = query_ip_set(zc, dual_host, :a, if_idx)
+      raw_aaaa = query_ip_set(zc, dual_host, :aaaa, if_idx)
+      assert raw_a == MapSet.new([ip4])
+      assert raw_aaaa == MapSet.new([ip6])
+
+      assert MapSet.new(
+               Zeroconf.resolve_host(zc, dual_host,
+                 family: :inet,
+                 interface_index: if_idx,
+                 timeout: 1_500
+               )
+             ) == raw_a
+
+      assert MapSet.new(
+               Zeroconf.resolve_host(zc, dual_host,
+                 family: :inet6,
+                 interface_index: if_idx,
+                 timeout: 1_500
+               )
+             ) == raw_aaaa
+
+      assert MapSet.new(
+               Zeroconf.resolve_host(zc, dual_host,
+                 family: :any,
+                 interface_index: if_idx,
+                 timeout: 1_500
+               )
+             ) == MapSet.union(raw_a, raw_aaaa)
+
+      # Also verify resolve_service/3 targeting `dual_host` returns both IPv4 and IPv6.
+      svc_name = "zc-dualsvc-#{token}"
+      svc_type = unique_service_type(token)
+
+      assert {:ok, svc_reg_ref, %Service{}} =
+               Zeroconf.register_service(zc,
+                 name: svc_name,
+                 type: svc_type,
+                 host: dual_host,
+                 port: 4338,
+                 interface_index: if_idx
+               )
+
+      assert {:ok, browse_ref} =
+               Zeroconf.browse_services(zc, svc_type, interface_index: if_idx)
+
+      instance = wait_for_service_added(browse_ref, svc_name, svc_type)
+      assert :ok = Zeroconf.cancel(zc, browse_ref)
+
+      assert {:ok, %Service{host: ^dual_host} = resolved_svc} =
+               Zeroconf.resolve_service(zc, instance, timeout: 1_500, family: :any)
+
+      assert MapSet.new(resolved_svc.addresses) == MapSet.new([ip4, ip6])
+
+      assert :ok = Zeroconf.cancel(zc, svc_reg_ref)
+      assert :ok = Zeroconf.cancel(zc, ref_aaaa)
+      assert :ok = Zeroconf.cancel(zc, ref_a)
+    end
+
+    test "resolve_host/3 returns all matching A records and all matching AAAA records on one interface" do
+      zc = start_zeroconf(backend: Zeroconf.Avahi)
+      token = unique_token()
+      {_host_name, _host_ip, if_idx} = discover_local_host(zc, token)
+
+      # 1. Two matching A records on one interface.
+      multi_a_host = "zc-multia-#{token}.local"
+      ip4_1 = {192, 0, 2, 111}
+      ip4_2 = {192, 0, 2, 112}
+      {:ok, rdata4_1} = Rdata.encode_a(ip4_1)
+      {:ok, rdata4_2} = Rdata.encode_a(ip4_2)
+
+      assert {:ok, a_ref1} =
+               Zeroconf.register_record(
+                 zc,
+                 %Record{
+                   name: multi_a_host,
+                   type: :a,
+                   rdata: rdata4_1,
+                   ttl: 120,
+                   interface_index: if_idx
+                 },
+                 shared: true
+               )
+
+      assert {:ok, a_ref2} =
+               Zeroconf.register_record(
+                 zc,
+                 %Record{
+                   name: multi_a_host,
+                   type: :a,
+                   rdata: rdata4_2,
+                   ttl: 120,
+                   interface_index: if_idx
+                 },
+                 shared: true
+               )
+
+      raw_a = query_ip_set(zc, multi_a_host, :a, if_idx)
+      assert raw_a == MapSet.new([ip4_1, ip4_2])
+
+      assert MapSet.new(
+               Zeroconf.resolve_host(zc, multi_a_host,
+                 family: :inet,
+                 interface_index: if_idx,
+                 timeout: 1_500
+               )
+             ) == raw_a
+
+      assert MapSet.new(
+               Zeroconf.resolve_host(zc, multi_a_host,
+                 family: :any,
+                 interface_index: if_idx,
+                 timeout: 1_500
+               )
+             ) == raw_a
+
+      # 2. Two matching AAAA records on one interface.
+      multi_aaaa_host = "zc-multiaaaa-#{token}.local"
+      ip6_1 = {0x2001, 0x0DB8, 0, 0, 0, 0, 0, 0x0201}
+      ip6_2 = {0x2001, 0x0DB8, 0, 0, 0, 0, 0, 0x0202}
+      {:ok, rdata6_1} = Rdata.encode_aaaa(ip6_1)
+      {:ok, rdata6_2} = Rdata.encode_aaaa(ip6_2)
+
+      assert {:ok, aaaa_ref1} =
+               Zeroconf.register_record(
+                 zc,
+                 %Record{
+                   name: multi_aaaa_host,
+                   type: :aaaa,
+                   rdata: rdata6_1,
+                   ttl: 120,
+                   interface_index: if_idx
+                 },
+                 shared: true
+               )
+
+      assert {:ok, aaaa_ref2} =
+               Zeroconf.register_record(
+                 zc,
+                 %Record{
+                   name: multi_aaaa_host,
+                   type: :aaaa,
+                   rdata: rdata6_2,
+                   ttl: 120,
+                   interface_index: if_idx
+                 },
+                 shared: true
+               )
+
+      raw_aaaa = query_ip_set(zc, multi_aaaa_host, :aaaa, if_idx)
+      assert raw_aaaa == MapSet.new([ip6_1, ip6_2])
+
+      assert MapSet.new(
+               Zeroconf.resolve_host(zc, multi_aaaa_host,
+                 family: :inet6,
+                 interface_index: if_idx,
+                 timeout: 1_500
+               )
+             ) == raw_aaaa
+
+      assert MapSet.new(
+               Zeroconf.resolve_host(zc, multi_aaaa_host,
+                 family: :any,
+                 interface_index: if_idx,
+                 timeout: 1_500
+               )
+             ) == raw_aaaa
+
+      assert :ok = Zeroconf.cancel(zc, aaaa_ref2)
+      assert :ok = Zeroconf.cancel(zc, aaaa_ref1)
+      assert :ok = Zeroconf.cancel(zc, a_ref2)
+      assert :ok = Zeroconf.cancel(zc, a_ref1)
+    end
+
+    test "resolve_host/3 early halt, timeout, and watch_host cancel clean up all RecordBrowsers against avahi-daemon" do
+      zc = start_zeroconf(backend: Zeroconf.Avahi)
+      avahi_server = :sys.get_state(zc).backend_state.server
+      token = unique_token()
+      {host_name, _host_ip, if_idx} = discover_local_host(zc, token)
+
+      # 1. Early halt with Enum.take(1) frees both A and AAAA RecordBrowsers promptly.
+      t0 = System.monotonic_time(:millisecond)
+
+      assert [ip] =
+               zc
+               |> Zeroconf.resolve_host(host_name,
+                 family: :any,
+                 interface_index: if_idx,
+                 timeout: @resolve_timeout
+               )
+               |> Enum.take(1)
+
+      assert valid_ip?(ip)
+      assert System.monotonic_time(:millisecond) - t0 < @resolve_timeout
+      assert_clean_live_handles(zc, avahi_server)
+
+      # 2. Timeout with no results returns [] and frees both RecordBrowsers.
+      assert [] =
+               zc
+               |> Zeroconf.resolve_host("zc-missing-#{token}.local",
+                 family: :any,
+                 interface_index: if_idx,
+                 timeout: 250
+               )
+               |> Enum.to_list()
+
+      assert_clean_live_handles(zc, avahi_server)
+
+      # 3. Direct watch_host(:any) delivers :all_for_now and explicit cancel frees both browsers.
+      assert {:ok, watch_ref} =
+               Zeroconf.Server.watch_host(zc, host_name,
+                 family: :any,
+                 interface_index: if_idx
+               )
+
+      assert map_size(:sys.get_state(avahi_server).handles) == 2
+      wait_for_all_for_now(watch_ref)
+      assert :ok = Zeroconf.cancel(zc, watch_ref)
+      assert_clean_live_handles(zc, avahi_server)
+    end
   end
 
   # ---------------------------------------------------------------------------
@@ -439,6 +714,11 @@ defmodule Zeroconf.Avahi.IntegrationTest do
   defp unique_service_type(token), do: "_zc#{token}._tcp"
 
   defp discover_local_host_ip(zc, token) do
+    {host, ip, _if_idx} = discover_local_host(zc, token)
+    {host, ip}
+  end
+
+  defp discover_local_host(zc, token) do
     svc_name = "zc-host-#{token}"
     svc_type = unique_service_type(token)
 
@@ -449,14 +729,44 @@ defmodule Zeroconf.Avahi.IntegrationTest do
     instance = wait_for_service_added(browse_ref, svc_name, svc_type)
     assert :ok = Zeroconf.cancel(zc, browse_ref)
 
-    assert {:ok, %Service{host: host} = resolved} =
+    assert {:ok, %Service{host: host, interface_index: if_idx} = resolved} =
              Zeroconf.resolve_service(zc, instance, timeout: @resolve_timeout, family: :inet)
 
     assert [ip] = Enum.take(resolved.addresses, 1)
     assert valid_ip?(ip)
     assert :ok = Zeroconf.cancel(zc, reg_ref)
 
-    {host, ip}
+    {host, ip, if_idx}
+  end
+
+  defp query_ip_set(zc, host_name, rr_type, if_idx) do
+    zc
+    |> Zeroconf.query_record(host_name, rr_type, interface_index: if_idx, timeout: 1_500)
+    |> Enum.reduce(MapSet.new(), fn %Record{rdata: rdata}, acc ->
+      decoder = if rr_type == :a, do: &Rdata.decode_a/1, else: &Rdata.decode_aaaa/1
+
+      case decoder.(rdata) do
+        {:ok, ip} -> MapSet.put(acc, ip)
+        {:error, _} -> acc
+      end
+    end)
+  end
+
+  defp assert_clean_live_handles(zc, avahi_server) do
+    _ = :sys.get_state(avahi_server)
+    _ = :sys.get_state(zc)
+    _ = :sys.get_state(avahi_server)
+
+    zc_state = :sys.get_state(zc)
+    server_state = :sys.get_state(avahi_server)
+
+    assert zc_state.registry.refs == %{}
+    assert zc_state.backend_state.active_handles == %{}
+    assert zc_state.backend_state.host_children == %{}
+    assert zc_state.backend_state.pending == %{}
+    assert zc_state.backend_state.pending_child_tokens == %{}
+    assert zc_state.backend_state.pending_host_handles == %{}
+    assert server_state.handles == %{}
   end
 
   defp discover_global_ipv6_ips(zc, host_name) do
