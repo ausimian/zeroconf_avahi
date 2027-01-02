@@ -18,9 +18,10 @@ defmodule Zeroconf.Avahi.Contract.LiveFixture do
   def capabilities do
     %{
       reconfirm_record: false,
-      # Phase 1 baseline: Avahi reverses TXT entries over D-Bus until A13 lands.
-      exact_txt_order: false,
-      strip_avahi_cookie_txt: true
+      exact_txt_order: true,
+      observed_record_ttl: nil,
+      strip_avahi_cookie_txt: true,
+      supports_multicast_ptr_registration: false
     }
   end
 
@@ -29,8 +30,10 @@ defmodule Zeroconf.Avahi.Contract.LiveFixture do
     %{
       reconfirm_record:
         "Avahi D-Bus API does not expose cache reconfirmation; returns {:error, %Zeroconf.Error{reason: :unsupported}}.",
-      exact_txt_order:
-        "Temporary Phase 1 exception until A13 preserves exact TXT order across Avahi D-Bus."
+      observed_record_ttl:
+        "Avahi D-Bus RecordBrowser does not report DNS record TTLs; observed %Zeroconf.Record{ttl: nil}.",
+      multicast_ptr_registration:
+        "avahi-daemon rejects publishing raw *.in-addr.arpa PTR records via EntryGroup.AddRecord with NotSupportedError."
     }
   end
 
@@ -41,4 +44,11 @@ defmodule Zeroconf.Avahi.Contract.LiveFixture do
 
   @impl Zeroconf.Contract.LiveFixture
   def stop_server(zc), do: Helpers.stop_safely(zc)
+
+  @impl Zeroconf.Contract.LiveFixture
+  def live_handle_count(zc) do
+    %{backend_state: %{active_handles: active_handles, server: avahi_server}} = :sys.get_state(zc)
+    %{handles: server_handles} = :sys.get_state(avahi_server)
+    max(map_size(active_handles), map_size(server_handles))
+  end
 end
