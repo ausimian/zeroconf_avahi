@@ -921,6 +921,188 @@ defmodule Zeroconf.AvahiTest do
       assert {:error, :not_found} = Zeroconf.cancel(zc2, ref2)
       assert_clean_server_state(bus2, zc2, avahi_server2)
     end
+
+    test "queued :service_renamed preserves newer TXT accepted by concurrent update_service_txt/3" do
+      parent = self()
+      {bus, zc} = start_zeroconf(bus_opts: [auto_establish?: false])
+      avahi_server = :sys.get_state(zc).backend_state.server
+
+      send_eg_state = fn bus_state, path, eg_state, err ->
+        sig = %{
+          path: path,
+          interface: Messages.entry_group_interface(),
+          member: "StateChanged",
+          body: [eg_state, err]
+        }
+
+        Enum.each(bus_state.matches, fn {mref, %{conn_id: cid, owner: owner, rule: rule}} ->
+          if Map.get(rule, :path) == path and
+               Map.get(rule, :interface) == Messages.entry_group_interface() do
+            send(owner, {:fake_dbus_signal, cid, mref, sig})
+          end
+        end)
+      end
+
+      # 1st Commit establishes initial registration ("R", v=1).
+      # 2nd Commit (late rename recovery for "R #2", v=1) enqueues StateChanged(:established)
+      # into avahi_server's mailbox and pauses so we can deterministically queue
+      # update_service_txt("v=2") right behind it while zc is blocked in handle_call.
+      FakeDBus.set_script(bus, "Commit", [
+        {:callback,
+         fn %{path: path}, st ->
+           send_eg_state.(st, path, Flags.entry_group_established(), "")
+           {{:ok, []}, st}
+         end},
+        {:callback,
+         fn %{path: path}, st ->
+           send_eg_state.(st, path, Flags.entry_group_established(), "")
+           send(parent, {:rename_commit_entered, self()})
+
+           receive do
+             :resume_commit -> {{:ok, []}, st}
+           end
+         end}
+      ])
+
+      assert {:ok, ref, %Service{name: "R", txt: [{"v", "1"}]}} =
+               Zeroconf.register_service(zc,
+                 name: "R",
+                 type: "_http._tcp",
+                 port: 4000,
+                 txt: [{"v", "1"}],
+                 auto_rename: true
+               )
+
+      eg_path = path_for(FakeDBus.active_objects(bus), Messages.entry_group_interface())
+      [{handle_id, {:service, _}}] = Map.to_list(:sys.get_state(zc).backend_state.active_handles)
+
+      # Trigger late collision -> enters 2nd Commit callback with StateChanged(:established)
+      # already queued at the head of avahi_server's mailbox.
+      FakeDBus.emit_signal(
+        bus,
+        eg_path,
+        Messages.entry_group_interface(),
+        "StateChanged",
+        [Flags.entry_group_collision(), "late conflict"]
+      )
+
+      assert_receive {:rename_commit_entered, bus_pid}
+
+      # Start update_service_txt(v=2): zc enters handle_call and queues {:update_service_txt, ...}
+      # behind StateChanged(:established) in avahi_server's mailbox.
+      t_upd = Task.async(fn -> Zeroconf.update_service_txt(zc, ref, [{"v", "2"}]) end)
+
+      wait_until(fn ->
+        {:messages, msgs} = Process.info(avahi_server, :messages)
+
+        Enum.any?(msgs, fn
+          {:"$gen_call", _from, {:update_service_txt, ^handle_id, [{"v", "2"}], _deadline}} ->
+            true
+
+          _other ->
+            false
+        end)
+      end)
+
+      # Release Commit: avahi_server processes StateChanged(:established) first (queueing
+      # {:avahi_event, handle_id, {:service_renamed, %{name: "R #2", txt: [{"v", "1"}]}}}
+      # into zc while zc is still inside handle_call), then processes UpdateServiceTxt("R #2", v=2)
+      # and replies :ok to zc before zc drains the queued :service_renamed event.
+      send(bus_pid, :resume_commit)
+      assert :ok = Task.await(t_upd, 1_000)
+
+      assert_receive {^ref, {:service_renamed, %Service{name: "R #2", txt: [{"v", "2"}]}}}
+
+      assert %{^handle_id => {:service, %Service{name: "R #2", txt: [{"v", "2"}]}}} =
+               :sys.get_state(zc).backend_state.active_handles
+
+      assert :ok = Zeroconf.cancel(zc, ref)
+      assert_clean_server_state(bus, zc, avahi_server)
+    end
+
+    test "timed-out update_service_txt/3 does not contaminate recovery AddService or :service_renamed TXT" do
+      parent = self()
+      {bus, zc} = start_zeroconf(backend_opts: [call_timeout: 40])
+      avahi_server = :sys.get_state(zc).backend_state.server
+
+      assert {:ok, ref, %Service{name: "R", txt: [{"v", "1"}], subtypes: ["_admin"]}} =
+               Zeroconf.register_service(zc,
+                 name: "R",
+                 type: "_http._tcp",
+                 port: 4000,
+                 txt: [{"v", "1"}],
+                 subtypes: ["_admin"],
+                 auto_rename: true
+               )
+
+      eg_path = path_for(FakeDBus.active_objects(bus), Messages.entry_group_interface())
+      [{handle_id, {:service, _}}] = Map.to_list(:sys.get_state(zc).backend_state.active_handles)
+
+      # Delay UpdateServiceTxt until after call_timeout expires, then return {:ok, []}.
+      FakeDBus.set_script(bus, "UpdateServiceTxt", [
+        {:callback,
+         fn _call, st ->
+           send(parent, {:update_txt_entered, self()})
+
+           receive do
+             :finish_update_txt -> {{:ok, []}, st}
+           end
+         end}
+      ])
+
+      t_upd = Task.async(fn -> Zeroconf.update_service_txt(zc, ref, [{"v", "timed_out"}]) end)
+      assert_receive {:update_txt_entered, bus_pid}
+      assert {:error, %Error{reason: :timeout}} = Task.await(t_upd, 1_000)
+
+      # Release the late D-Bus reply after the deadline has expired.
+      send(bus_pid, :finish_update_txt)
+
+      # Synchronize both processes and verify neither committed the timed-out TXT.
+      assert %{
+               handles: %{
+                 ^handle_id => %{machine: %{registration: {:service, %{txt: [{"v", "1"}]}}}}
+               }
+             } =
+               :sys.get_state(avahi_server)
+
+      assert %{^handle_id => {:service, %Service{name: "R", txt: [{"v", "1"}]}}} =
+               :sys.get_state(zc).backend_state.active_handles
+
+      # Trigger a late collision and verify both recovery AddService and :service_renamed use v=1.
+      FakeDBus.emit_signal(
+        bus,
+        eg_path,
+        Messages.entry_group_interface(),
+        "StateChanged",
+        [Flags.entry_group_collision(), "late conflict"]
+      )
+
+      assert_receive {^ref,
+                      {:service_renamed,
+                       %Service{name: "R #2", txt: [{"v", "1"}], subtypes: ["_admin"]}}}
+
+      trace = FakeDBus.trace(bus)
+
+      assert Enum.any?(trace, fn
+               {:call,
+                %{member: "AddService", args: [_, _, _, "R #2", "_http._tcp", _, _, _, [~c"v=1"]]}} ->
+                 true
+
+               _ ->
+                 false
+             end)
+
+      refute Enum.any?(trace, fn
+               {:call, %{member: "AddService", args: [_, _, _, _, _, _, _, _, [~c"v=timed_out"]]}} ->
+                 true
+
+               _ ->
+                 false
+             end)
+
+      assert :ok = Zeroconf.cancel(zc, ref)
+      assert_clean_server_state(bus, zc, avahi_server)
+    end
   end
 
   describe "non-blocking pending requests (C8)" do

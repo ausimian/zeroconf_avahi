@@ -539,6 +539,62 @@ defmodule Zeroconf.Avahi.ServerTest do
       assert {:error, :not_found} = Server.cancel(server3, id3)
       :ok = Server.stop(server3)
     end
+
+    test "update_service_txt whose deadline expires mid-call returns :timeout and preserves machine TXT" do
+      parent = self()
+      {bus, server} = start_server(sink: self())
+
+      assert {:ok, id, {:service, %{name: "My App", txt: [{"version", "1"}, "tls"]}}} =
+               Server.register_service(server, @service_spec, auto_rename: true)
+
+      [path] = Map.keys(FakeDBus.active_objects(bus))
+
+      FakeDBus.set_script(bus, "UpdateServiceTxt", [
+        {:callback,
+         fn _call, st ->
+           send(parent, {:update_txt_entered, self()})
+
+           receive do
+             :finish_update_txt -> {{:ok, []}, st}
+           end
+         end}
+      ])
+
+      deadline = System.monotonic_time(:millisecond) + 30
+
+      t_upd =
+        Task.async(fn ->
+          Server.update_service_txt(server, id, [{"version", "stale"}], 1_000, deadline)
+        end)
+
+      assert_receive {:update_txt_entered, bus_pid}
+      wait_until(fn -> System.monotonic_time(:millisecond) >= deadline end)
+      send(bus_pid, :finish_update_txt)
+
+      assert {:error, :timeout} = Task.await(t_upd, 1_000)
+
+      assert %{
+               handles: %{
+                 ^id => %{machine: %{registration: {:service, %{txt: [{"version", "1"}, "tls"]}}}}
+               }
+             } =
+               :sys.get_state(server)
+
+      # Subsequent late collision re-adds and reports the original TXT, not the timed-out TXT.
+      FakeDBus.emit_signal(
+        bus,
+        path,
+        Messages.entry_group_interface(),
+        "StateChanged",
+        [Flags.entry_group_collision(), "late conflict"]
+      )
+
+      assert_receive {:avahi_event, ^id,
+                      {:service_renamed, %{name: "My App #2", txt: [{"version", "1"}, "tls"]}}}
+
+      assert :ok = Server.cancel(server, id)
+      :ok = Server.stop(server)
+    end
   end
 
   describe "option and parameter validation" do

@@ -1522,8 +1522,12 @@ defmodule Zeroconf.Avahi.Server do
 
     case state.dbus.call(state.conn, call, call_timeout) do
       {:ok, _reply} ->
-        updated = %{entry | machine: next_machine}
-        {:reply, :ok, put_entry(state, updated)}
+        if deadline_expired?(deadline) do
+          {:reply, {:error, :timeout}, state}
+        else
+          updated = %{entry | machine: next_machine}
+          {:reply, :ok, put_entry(state, updated)}
+        end
 
       {:error, :disconnected} ->
         {:reply, {:error, :disconnected}, disconnect_state(state, :disconnected, false)}

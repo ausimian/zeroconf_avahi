@@ -331,8 +331,15 @@ defmodule Zeroconf.Avahi do
     case safe_call(fn ->
            Server.update_service_txt(state.server, handle_id, txt, gen_timeout, deadline)
          end) do
-      :ok -> {:ok, update_service_handle_txt(state, handle_id, txt)}
-      {:error, reason} -> {:error, to_error(reason), state}
+      :ok ->
+        if deadline_expired?(deadline) do
+          {:error, to_error(:timeout), state}
+        else
+          {:ok, update_service_handle_txt(state, handle_id, txt)}
+        end
+
+      {:error, reason} ->
+        {:error, to_error(reason), state}
     end
   end
 
@@ -1101,7 +1108,16 @@ defmodule Zeroconf.Avahi do
          {:service, %Service{} = service},
          {:service_renamed, est}
        ) do
-    updated = %{build_registered_service(est, service.domain) | addresses: service.addresses}
+    updated = %{
+      service
+      | name: est.name,
+        type: est.type,
+        domain: normalize_domain(est.domain, service.domain),
+        subtypes: est.subtypes,
+        host: empty_to_nil(est.host),
+        port: est.port,
+        interface_index: Flags.index_from_interface(est.interface)
+    }
 
     {:ok, [{:event, handle_id, {:service_renamed, updated}}],
      put_handle(state, handle_id, {:service, updated})}
