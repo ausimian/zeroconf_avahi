@@ -109,6 +109,16 @@ defmodule Zeroconf.Avahi do
   owner (`:owner` is rejected). Publishing functions
   (`Zeroconf.register_service/2`, `Zeroconf.register_alias/4`, and
   `Zeroconf.register_record/3`) retain `:owner` for registration ownership.
+
+  ## Subtype Browsing (`browse_services/3`)
+
+  Pass the base service type (for example `"_http._tcp"`) together with the
+  portable `:subtype` option (for example `subtype: "_admin"`). `Zeroconf.Avahi`
+  validates both via `Zeroconf.Options`, encodes the Avahi D-Bus
+  `ServiceBrowserPrepare` type argument as `"\#{subtype}._sub.\#{base_type}"`
+  (trimming any trailing `"."` on `base_type`), and normalises every emitted
+  `%Zeroconf.Instance{}` on `ItemNew` / `ItemRemove` back to the base service
+  `type` so instances pass directly to `Zeroconf.resolve_service/3`.
   """
 
   @behaviour Zeroconf.Backend
@@ -128,7 +138,7 @@ defmodule Zeroconf.Avahi do
   alias Zeroconf.Avahi.DBus.Rebus, as: RebusTransport
   alias Zeroconf.Avahi.Server
   alias Zeroconf.Codec.{Rdata, Txt}
-  alias Zeroconf.{Error, Instance, Record, Service}
+  alias Zeroconf.{Error, Instance, Options, Record, Service}
 
   @init_opt_keys [:dbus, :dbus_opts, :call_timeout, :max_retries, :watch_daemon]
   @default_call_timeout 5_000
@@ -450,15 +460,23 @@ defmodule Zeroconf.Avahi do
 
   @impl Zeroconf.Backend
   def browse_services(type, opts, %__MODULE__{} = state) do
-    params = %{
-      interface: Flags.interface_from_index(Keyword.get(opts, :interface_index, 0)),
-      protocol: Flags.proto_unspec(),
-      type: type,
-      domain: Keyword.get(opts, :domain, ""),
-      flags: 0
-    }
+    with :ok <- Options.validate_keyword_list(opts),
+         :ok <- Options.validate_browse_service_type(type),
+         {:ok, subtype} <- fetch_browse_subtype(opts),
+         :ok <- validate_browse_subtype_pair(type, subtype) do
+      params = %{
+        interface: Flags.interface_from_index(Keyword.get(opts, :interface_index, 0)),
+        protocol: Flags.proto_unspec(),
+        type: encode_browse_service_type(type, subtype),
+        domain: Keyword.get(opts, :domain, ""),
+        flags: 0
+      }
 
-    start_watcher(state, :service_browser, params, opts)
+      start_watcher(state, :service_browser, params, opts)
+    else
+      {:error, %Error{} = err} ->
+        {:error, err, state}
+    end
   end
 
   @impl Zeroconf.Backend
@@ -1421,10 +1439,52 @@ defmodule Zeroconf.Avahi do
   defp build_instance(item) do
     %Instance{
       name: item.name,
-      type: item.type,
+      type: normalize_browse_instance_type(item.type),
       domain: item.domain,
       interface_index: Flags.index_from_interface(item.interface)
     }
+  end
+
+  defp fetch_browse_subtype(opts) do
+    case Keyword.get_values(opts, :subtype) do
+      [] ->
+        {:ok, nil}
+
+      [subtype] ->
+        with :ok <- Options.validate_subtype(subtype) do
+          {:ok, subtype}
+        end
+
+      [_first, _second | _rest] ->
+        {:error, Error.new(:invalid_option, {:duplicate_option, :subtype})}
+    end
+  end
+
+  defp validate_browse_subtype_pair(_type, nil), do: :ok
+
+  defp validate_browse_subtype_pair(type, subtype) do
+    Options.validate_browse_service_subtype_pair(type, subtype: subtype)
+  end
+
+  defp encode_browse_service_type(type, nil), do: type
+
+  defp encode_browse_service_type(type, subtype) do
+    base_type = String.trim_trailing(type, ".")
+    "#{subtype}._sub.#{base_type}"
+  end
+
+  defp normalize_browse_instance_type(type) when is_binary(type) do
+    stripped =
+      case String.split(type, ".", parts: 3) do
+        [label1, sub_label, base_type]
+        when byte_size(label1) > 0 and byte_size(base_type) > 0 ->
+          if String.downcase(sub_label) == "_sub", do: base_type, else: type
+
+        _other ->
+          type
+      end
+
+    String.trim_trailing(stripped, ".")
   end
 
   defp build_record(item) do

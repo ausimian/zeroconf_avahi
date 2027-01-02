@@ -78,12 +78,14 @@ defmodule Zeroconf.Avahi.IntegrationTest do
       assert if_idx > 0
 
       assert {:ok, sub_ref} =
-               Zeroconf.browse_services(zc, "_admin._sub.#{svc_type}",
+               Zeroconf.browse_services(zc, svc_type,
                  domain: "local",
+                 subtype: "_admin",
                  into: self()
                )
 
-      _sub_instance = wait_for_service_added(sub_ref, svc_name, svc_type)
+      assert %Instance{name: ^svc_name, type: ^svc_type, domain: "local"} =
+               wait_for_service_added(sub_ref, svc_name, svc_type)
 
       assert {:ok, %Service{} = resolved} =
                Zeroconf.resolve_service(zc, instance, timeout: @resolve_timeout)
@@ -1020,6 +1022,132 @@ defmodule Zeroconf.Avahi.IntegrationTest do
       assert :ok = Zeroconf.cancel(zc, svc_reg_ref)
       assert_clean_live_handles(zc, avahi_server)
     end
+
+    test "portable subtype: filter isolates matching services in both lazy stream and into: pid modes" do
+      zc = start_zeroconf(backend: Zeroconf.Avahi)
+      avahi_server = :sys.get_state(zc).backend_state.server
+      token = unique_token()
+      base_type = unique_service_type(token)
+      admin_name = "zc-sub-admin-#{token}"
+      plain_name = "zc-sub-plain-#{token}"
+      other_name = "zc-sub-other-#{token}"
+
+      assert {:ok, admin_reg_ref, %Service{name: ^admin_name, type: ^base_type}} =
+               Zeroconf.register_service(zc,
+                 name: admin_name,
+                 type: base_type,
+                 port: 4344,
+                 txt: [{"role", "admin"}],
+                 subtypes: ["_admin"]
+               )
+
+      assert {:ok, plain_reg_ref, %Service{name: ^plain_name, type: ^base_type}} =
+               Zeroconf.register_service(zc,
+                 name: plain_name,
+                 type: base_type,
+                 port: 4345,
+                 txt: [{"role", "plain"}]
+               )
+
+      assert {:ok, other_reg_ref, %Service{name: ^other_name, type: ^base_type}} =
+               Zeroconf.register_service(zc,
+                 name: other_name,
+                 type: base_type,
+                 port: 4346,
+                 txt: [{"role", "other"}],
+                 subtypes: ["_other"]
+               )
+
+      # Confirm all three sibling services are live and discoverable on the unfiltered base type.
+      all_events =
+        Zeroconf.browse_services(zc, base_type, domain: "local", timeout: 1_000)
+        |> Enum.to_list()
+
+      all_added_names =
+        all_events
+        |> Enum.flat_map(fn
+          {:service_added, %Instance{name: name, type: ^base_type}} -> [name]
+          _other -> []
+        end)
+        |> MapSet.new()
+
+      assert MapSet.subset?(MapSet.new([admin_name, plain_name, other_name]), all_added_names)
+
+      # 1. into: self() mode with portable subtype: "_admin"
+      assert {:ok, sub_ref} =
+               Zeroconf.browse_services(zc, base_type,
+                 domain: "local",
+                 subtype: "_admin",
+                 into: self()
+               )
+
+      admin_inst = wait_for_service_added(sub_ref, admin_name, base_type)
+      assert %Instance{name: ^admin_name, type: ^base_type, domain: "local"} = admin_inst
+
+      # Drain settle window to confirm unsubtyped and _other siblings are excluded.
+      extra_events = drain_all_service_events(sub_ref, 500, [])
+
+      for {:service_added, %Instance{} = inst} <- extra_events do
+        assert inst.name == admin_name
+        assert inst.type == base_type
+      end
+
+      refute Enum.any?(extra_events, fn
+               {_tag, %Instance{name: name}} -> name in [plain_name, other_name]
+               _other -> false
+             end)
+
+      assert {:ok, %Service{name: ^admin_name, type: ^base_type, port: 4344} = resolved_into} =
+               Zeroconf.resolve_service(zc, admin_inst, timeout: @resolve_timeout)
+
+      assert [ip_into] = Enum.take(resolved_into.addresses, 1)
+      assert valid_ip?(ip_into)
+
+      assert :ok = Zeroconf.cancel(zc, sub_ref)
+      assert {:error, :not_found} = Zeroconf.cancel(zc, sub_ref)
+      assert_live_handle_count(zc, avahi_server, 3)
+
+      # 2. Lazy stream mode with portable subtype: "_admin"
+      stream_events =
+        Zeroconf.browse_services(zc, base_type,
+          domain: "local",
+          subtype: "_admin",
+          timeout: 1_000
+        )
+        |> Enum.to_list()
+
+      stream_added =
+        for {:service_added, %Instance{} = inst} <- stream_events do
+          assert inst.type == base_type
+          inst
+        end
+
+      assert stream_added != []
+      assert Enum.all?(stream_added, &(&1.name == admin_name))
+      refute Enum.any?(stream_added, &(&1.name in [plain_name, other_name]))
+
+      [stream_admin_inst | _] = stream_added
+
+      assert {:ok, %Service{name: ^admin_name, type: ^base_type, port: 4344} = resolved_stream} =
+               Zeroconf.resolve_service(zc, stream_admin_inst, timeout: @resolve_timeout)
+
+      assert [ip_stream] = Enum.take(resolved_stream.addresses, 1)
+      assert valid_ip?(ip_stream)
+
+      assert_live_handle_count(zc, avahi_server, 3)
+
+      # Native Avahi subtype syntax in `type` is rejected before touching avahi-daemon.
+      assert {:error, %Error{reason: :invalid_option}} =
+               Zeroconf.browse_services(zc, "_admin._sub.#{base_type}",
+                 domain: "local",
+                 into: self()
+               )
+
+      assert :ok = Zeroconf.cancel(zc, other_reg_ref)
+      assert :ok = Zeroconf.cancel(zc, plain_reg_ref)
+      assert :ok = Zeroconf.cancel(zc, admin_reg_ref)
+      assert_clean_live_handles(zc, avahi_server)
+    end
   end
 
   # ---------------------------------------------------------------------------
@@ -1390,6 +1518,22 @@ defmodule Zeroconf.Avahi.IntegrationTest do
     after
       settle_ms ->
         acc
+    end
+  end
+
+  defp drain_all_service_events(ref, settle_ms, acc) do
+    receive do
+      {^ref, marker} when marker in [:all_for_now, :done] ->
+        flunk("unexpected public batch marker during settle window: #{inspect(marker)}")
+
+      {^ref, {:error, %Error{} = err}} ->
+        flunk("browse_services failed during settle window: #{inspect(err)}")
+
+      {^ref, event} ->
+        drain_all_service_events(ref, settle_ms, [event | acc])
+    after
+      settle_ms ->
+        Enum.reverse(acc)
     end
   end
 

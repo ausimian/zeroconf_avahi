@@ -5490,6 +5490,583 @@ defmodule Zeroconf.AvahiTest do
     end
   end
 
+  describe "portable subtype browsing (C12)" do
+    test "encodes :subtype as Avahi <subtype>._sub.<base_type>, trims trailing dot, and passes base type unchanged when absent" do
+      {bus, zc} = start_zeroconf()
+      avahi_server = :sys.get_state(zc).backend_state.server
+
+      assert {:ok, ref_sub} =
+               Zeroconf.browse_services(zc, "_zctest._tcp", subtype: "_admin", into: self())
+
+      assert {:ok, ref_sub_dot} =
+               Zeroconf.browse_services(zc, "_zctest._tcp.", subtype: "_admin", into: self())
+
+      assert {:ok, ref_plain} = Zeroconf.browse_services(zc, "_zctest._tcp", into: self())
+      assert {:ok, ref_plain_dot} = Zeroconf.browse_services(zc, "_zctest._tcp.", into: self())
+
+      assert {:ok, ref_sub_base} =
+               Zeroconf.browse_services(zc, "_sub._tcp", subtype: "_admin", into: self())
+
+      assert {:ok, ref_services_sub} =
+               Zeroconf.browse_services(zc, "_zctest._tcp", subtype: "_services", into: self())
+
+      prepare_types =
+        bus
+        |> FakeDBus.trace()
+        |> Enum.flat_map(fn
+          {:call, %{member: "ServiceBrowserPrepare", args: [-1, -1, wire_type, "local", 0]}} ->
+            [wire_type]
+
+          _other ->
+            []
+        end)
+
+      assert prepare_types == [
+               "_admin._sub._zctest._tcp",
+               "_admin._sub._zctest._tcp",
+               "_zctest._tcp",
+               "_zctest._tcp.",
+               "_admin._sub._sub._tcp",
+               "_services._sub._zctest._tcp"
+             ]
+
+      for ref <- [
+            ref_sub,
+            ref_sub_dot,
+            ref_plain,
+            ref_plain_dot,
+            ref_sub_base,
+            ref_services_sub
+          ] do
+        assert :ok = Zeroconf.cancel(zc, ref)
+      end
+
+      assert_clean_server_state(bus, zc, avahi_server)
+    end
+
+    test "normalizes Instance.type to base service type on ItemNew/ItemRemove and supports resolve_service/3 and cancel/2 in both into: pid and stream modes" do
+      s_iface = Messages.service_browser_interface()
+      sr_iface = Messages.service_resolver_interface()
+      rb_iface = Messages.record_browser_interface()
+
+      {bus, zc} =
+        start_zeroconf(
+          bus_opts: [
+            scripts: %{
+              {:on_start, sr_iface} => [
+                {:signals,
+                 [
+                   {"Found",
+                    [
+                      2,
+                      0,
+                      "AdminSvc",
+                      "_zctest._tcp",
+                      "local",
+                      "admin.local",
+                      0,
+                      "",
+                      8443,
+                      [~c"role=admin"],
+                      4
+                    ]}
+                 ]},
+                {:signals,
+                 [
+                   {"Found",
+                    [
+                      2,
+                      0,
+                      "StreamAdmin",
+                      "_zctest._tcp",
+                      "local",
+                      "stream-admin.local",
+                      0,
+                      "",
+                      8444,
+                      [~c"role=stream"],
+                      4
+                    ]}
+                 ]}
+              ],
+              {:on_start, rb_iface} => [
+                {:signals,
+                 [
+                   {"ItemNew", [2, 0, "admin.local", 1, 1, [192, 168, 10, 1], 4]},
+                   {"AllForNow", []}
+                 ]},
+                {:signals, [{"AllForNow", []}]},
+                {:signals,
+                 [
+                   {"ItemNew", [2, 0, "stream-admin.local", 1, 1, [192, 168, 10, 2], 4]},
+                   {"AllForNow", []}
+                 ]},
+                {:signals, [{"AllForNow", []}]}
+              ]
+            }
+          ]
+        )
+
+      avahi_server = :sys.get_state(zc).backend_state.server
+
+      # 1. into: pid mode — ItemNew/ItemRemove echo subtype-qualified wire types across dual-stack
+      assert {:ok, ref} =
+               Zeroconf.browse_services(zc, "_zctest._tcp", subtype: "_admin", into: self())
+
+      path = path_for(FakeDBus.active_objects(bus), s_iface)
+
+      FakeDBus.emit_signal(bus, path, s_iface, "ItemNew", [
+        2,
+        0,
+        "AdminSvc",
+        "_admin._sub._zctest._tcp",
+        "local",
+        4
+      ])
+
+      FakeDBus.emit_signal(bus, path, s_iface, "ItemNew", [
+        2,
+        1,
+        "AdminSvc",
+        "_ADMIN._SUB._zctest._tcp.",
+        "local",
+        4
+      ])
+
+      assert_receive {^ref,
+                      {:service_added,
+                       %Instance{
+                         name: "AdminSvc",
+                         type: "_zctest._tcp",
+                         domain: "local",
+                         interface_index: 2
+                       } = inst}}
+
+      refute_receive {^ref, {:service_added, _}}, 30
+
+      # Discovered instance resolves cleanly with base type via ordinary resolve_service/3
+      assert {:ok, %Service{name: "AdminSvc", type: "_zctest._tcp", port: 8443} = resolved} =
+               Zeroconf.resolve_service(zc, inst, timeout: 100)
+
+      assert [{192, 168, 10, 1}] = Enum.to_list(resolved.addresses)
+
+      assert Enum.any?(FakeDBus.trace(bus), fn
+               {:call,
+                %{
+                  member: "ServiceResolverPrepare",
+                  args: [2, -1, "AdminSvc", "_zctest._tcp", "local", -1, _]
+                }} ->
+                 true
+
+               _other ->
+                 false
+             end)
+
+      # Removal coalesces across IPv4 and IPv6 and emits normalized base type
+      FakeDBus.emit_signal(bus, path, s_iface, "ItemRemove", [
+        2,
+        0,
+        "AdminSvc",
+        "_admin._sub._zctest._tcp",
+        "local",
+        4
+      ])
+
+      refute_receive {^ref, {:service_removed, _}}, 30
+
+      FakeDBus.emit_signal(bus, path, s_iface, "ItemRemove", [
+        2,
+        1,
+        "AdminSvc",
+        "_admin._sub._zctest._tcp",
+        "local",
+        4
+      ])
+
+      assert_receive {^ref,
+                      {:service_removed,
+                       %Instance{
+                         name: "AdminSvc",
+                         type: "_zctest._tcp",
+                         domain: "local",
+                         interface_index: 2
+                       }}}
+
+      assert :ok = Zeroconf.cancel(zc, ref)
+      assert {:error, :not_found} = Zeroconf.cancel(zc, ref)
+      assert_clean_server_state(bus, zc, avahi_server)
+
+      # Also verify base type "_sub._tcp" with subtype "_admin" normalizes to "_sub._tcp"
+      assert {:ok, sub_base_ref} =
+               Zeroconf.browse_services(zc, "_sub._tcp", subtype: "_admin", into: self())
+
+      sub_base_path = path_for(FakeDBus.active_objects(bus), s_iface)
+
+      FakeDBus.emit_signal(bus, sub_base_path, s_iface, "ItemNew", [
+        2,
+        0,
+        "SubBaseSvc",
+        "_admin._sub._sub._tcp",
+        "local",
+        4
+      ])
+
+      assert_receive {^sub_base_ref,
+                      {:service_added,
+                       %Instance{name: "SubBaseSvc", type: "_sub._tcp", domain: "local"}}}
+
+      assert :ok = Zeroconf.cancel(zc, sub_base_ref)
+      assert_clean_server_state(bus, zc, avahi_server)
+
+      # 2. Default lazy stream mode
+      FakeDBus.set_script(bus, {:on_start, s_iface}, [
+        {:signals,
+         [
+           {"ItemNew", [2, 0, "StreamAdmin", "_admin._sub._zctest._tcp", "local", 4]},
+           {"ItemRemove", [2, 0, "StreamAdmin", "_admin._sub._zctest._tcp", "local", 4]}
+         ]}
+      ])
+
+      stream_events =
+        Zeroconf.browse_services(zc, "_zctest._tcp", subtype: "_admin", timeout: 80)
+        |> Enum.to_list()
+
+      assert [
+               {:service_added,
+                %Instance{
+                  name: "StreamAdmin",
+                  type: "_zctest._tcp",
+                  domain: "local",
+                  interface_index: 2
+                } = stream_inst},
+               {:service_removed,
+                %Instance{
+                  name: "StreamAdmin",
+                  type: "_zctest._tcp",
+                  domain: "local",
+                  interface_index: 2
+                }}
+             ] = stream_events
+
+      assert {:ok,
+              %Service{name: "StreamAdmin", type: "_zctest._tcp", port: 8444} = resolved_stream} =
+               Zeroconf.resolve_service(zc, stream_inst, timeout: 100)
+
+      assert [{192, 168, 10, 2}] = Enum.to_list(resolved_stream.addresses)
+      assert_clean_server_state(bus, zc, avahi_server)
+    end
+
+    test "concurrent filtered (_admin, _other) and unfiltered browsers isolate siblings in both into: pid and lazy stream modes" do
+      s_iface = Messages.service_browser_interface()
+      {bus, zc} = start_zeroconf()
+      avahi_server = :sys.get_state(zc).backend_state.server
+
+      # 1. Concurrent into: pid browsers on the same server
+      assert {:ok, admin_ref} =
+               Zeroconf.browse_services(zc, "_zctest._tcp", subtype: "_admin", into: self())
+
+      admin_path = path_for_latest_object(bus, s_iface)
+
+      assert {:ok, other_ref} =
+               Zeroconf.browse_services(zc, "_zctest._tcp", subtype: "_other", into: self())
+
+      other_path = path_for_latest_object(bus, s_iface)
+
+      assert {:ok, all_ref} = Zeroconf.browse_services(zc, "_zctest._tcp", into: self())
+      all_path = path_for_latest_object(bus, s_iface)
+
+      assert length(Enum.uniq([admin_path, other_path, all_path])) == 3
+
+      # Simulate daemon routing:
+      # - AdminSvc (subtypes: ["_admin"]) -> admin_path and all_path
+      # - OtherSvc (subtypes: ["_other"]) -> other_path and all_path
+      # - PlainSvc (no subtypes) -> all_path only
+      FakeDBus.emit_signal(bus, admin_path, s_iface, "ItemNew", [
+        2,
+        0,
+        "AdminSvc",
+        "_admin._sub._zctest._tcp",
+        "local",
+        4
+      ])
+
+      FakeDBus.emit_signal(bus, other_path, s_iface, "ItemNew", [
+        2,
+        0,
+        "OtherSvc",
+        "_other._sub._zctest._tcp",
+        "local",
+        4
+      ])
+
+      for name <- ["AdminSvc", "OtherSvc", "PlainSvc"] do
+        FakeDBus.emit_signal(bus, all_path, s_iface, "ItemNew", [
+          2,
+          0,
+          name,
+          "_zctest._tcp",
+          "local",
+          4
+        ])
+      end
+
+      collected = collect_ref_events([admin_ref, other_ref, all_ref], 5, [])
+      admin_events = for {^admin_ref, ev} <- collected, do: ev
+      other_events = for {^other_ref, ev} <- collected, do: ev
+      all_events = for {^all_ref, ev} <- collected, do: ev
+
+      assert admin_events == [
+               {:service_added,
+                %Instance{
+                  name: "AdminSvc",
+                  type: "_zctest._tcp",
+                  domain: "local",
+                  interface_index: 2
+                }}
+             ]
+
+      assert other_events == [
+               {:service_added,
+                %Instance{
+                  name: "OtherSvc",
+                  type: "_zctest._tcp",
+                  domain: "local",
+                  interface_index: 2
+                }}
+             ]
+
+      assert all_events == [
+               {:service_added,
+                %Instance{
+                  name: "AdminSvc",
+                  type: "_zctest._tcp",
+                  domain: "local",
+                  interface_index: 2
+                }},
+               {:service_added,
+                %Instance{
+                  name: "OtherSvc",
+                  type: "_zctest._tcp",
+                  domain: "local",
+                  interface_index: 2
+                }},
+               {:service_added,
+                %Instance{
+                  name: "PlainSvc",
+                  type: "_zctest._tcp",
+                  domain: "local",
+                  interface_index: 2
+                }}
+             ]
+
+      refute_any_ref_event(30)
+
+      for ref <- [admin_ref, other_ref, all_ref] do
+        assert :ok = Zeroconf.cancel(zc, ref)
+      end
+
+      assert_clean_server_state(bus, zc, avahi_server)
+
+      # 2. Concurrent lazy streams on the same server
+      stream_admin =
+        Task.async(fn ->
+          Zeroconf.browse_services(zc, "_zctest._tcp", subtype: "_admin", timeout: 250)
+          |> Enum.to_list()
+        end)
+
+      stream_other =
+        Task.async(fn ->
+          Zeroconf.browse_services(zc, "_zctest._tcp", subtype: "_other", timeout: 250)
+          |> Enum.to_list()
+        end)
+
+      stream_all =
+        Task.async(fn ->
+          Zeroconf.browse_services(zc, "_zctest._tcp", timeout: 250)
+          |> Enum.to_list()
+        end)
+
+      wait_until(fn ->
+        started_count =
+          FakeDBus.active_objects(bus)
+          |> Enum.count(fn {_path, obj} -> obj.interface == s_iface and obj.started? end)
+
+        started_count == 3 and map_size(:sys.get_state(zc).registry.refs) == 3
+      end)
+
+      # Match each started browser path back to the wire type requested in ServiceBrowserPrepare
+      path_by_wire_type = active_service_browser_paths_by_type(bus)
+
+      s_admin_path = Map.fetch!(path_by_wire_type, "_admin._sub._zctest._tcp")
+      s_other_path = Map.fetch!(path_by_wire_type, "_other._sub._zctest._tcp")
+      s_all_path = Map.fetch!(path_by_wire_type, "_zctest._tcp")
+
+      FakeDBus.emit_signal(bus, s_admin_path, s_iface, "ItemNew", [
+        2,
+        0,
+        "AdminSvc",
+        "_admin._sub._zctest._tcp",
+        "local",
+        4
+      ])
+
+      FakeDBus.emit_signal(bus, s_other_path, s_iface, "ItemNew", [
+        2,
+        0,
+        "OtherSvc",
+        "_other._sub._zctest._tcp",
+        "local",
+        4
+      ])
+
+      for name <- ["AdminSvc", "OtherSvc", "PlainSvc"] do
+        FakeDBus.emit_signal(bus, s_all_path, s_iface, "ItemNew", [
+          2,
+          0,
+          name,
+          "_zctest._tcp",
+          "local",
+          4
+        ])
+      end
+
+      assert [
+               {:service_added,
+                %Instance{name: "AdminSvc", type: "_zctest._tcp", interface_index: 2}}
+             ] = Task.await(stream_admin, 1_000)
+
+      assert [
+               {:service_added,
+                %Instance{name: "OtherSvc", type: "_zctest._tcp", interface_index: 2}}
+             ] = Task.await(stream_other, 1_000)
+
+      assert [
+               {:service_added,
+                %Instance{name: "AdminSvc", type: "_zctest._tcp", interface_index: 2}},
+               {:service_added,
+                %Instance{name: "OtherSvc", type: "_zctest._tcp", interface_index: 2}},
+               {:service_added,
+                %Instance{name: "PlainSvc", type: "_zctest._tcp", interface_index: 2}}
+             ] = Task.await(stream_all, 1_000)
+
+      assert_clean_server_state(bus, zc, avahi_server)
+    end
+
+    test "rejects invalid :subtype, embedded native subtype syntax, and reserved (_dns-sd._udp, _services) before calling ServiceBrowserPrepare" do
+      {bus, zc} = start_zeroconf()
+      avahi_server = :sys.get_state(zc).backend_state.server
+
+      invalid_cases = [
+        # Embedded native subtype syntax or invalid base service types
+        {"_admin._sub._zctest._tcp", []},
+        {"_zctest._tcp,_admin", []},
+        {"_admin._zctest._tcp", []},
+        {"_zctest._sub", []},
+        {"_zctest", []},
+        {"", []},
+        # Invalid :subtype values
+        {"_zctest._tcp", [subtype: "admin"]},
+        {"_zctest._tcp", [subtype: "_a"]},
+        {"_zctest._tcp", [subtype: "_" <> String.duplicate("a", 63)]},
+        {"_zctest._tcp", [subtype: "_admin._sub"]},
+        {"_zctest._tcp", [subtype: "_admin,_other"]},
+        {"_zctest._tcp", [subtype: "_admin\\x"]},
+        {"_zctest._tcp", [subtype: "_admin test"]},
+        {"_zctest._tcp", [subtype: nil]},
+        {"_zctest._tcp", [subtype: :admin]},
+        # Reserved Bonjour service-type enumeration pair
+        {"_dns-sd._udp", [subtype: "_services"]},
+        {"_DNS-SD._UDP.", [subtype: "_SERVICES"]}
+      ]
+
+      # 1. Public Zeroconf.browse_services/3 (lazy stream and into: pid modes)
+      for {type, opts} <- invalid_cases do
+        err =
+          assert_raise Error, fn ->
+            Zeroconf.browse_services(zc, type, opts)
+          end
+
+        assert err.reason == :invalid_option
+
+        assert {:error, %Error{reason: :invalid_option}} =
+                 Zeroconf.browse_services(zc, type, Keyword.put(opts, :into, self()))
+      end
+
+      refute Enum.any?(
+               FakeDBus.trace(bus),
+               &match?({:call, %{member: "ServiceBrowserPrepare"}}, &1)
+             )
+
+      assert_clean_server_state(bus, zc, avahi_server)
+
+      # 2. Direct Zeroconf.Avahi.browse_services/3 backend calls
+      {:ok, direct_bus} = FakeDBus.start_link()
+
+      {:ok, backend_state} =
+        Zeroconf.Avahi.init(dbus: FakeDBus, dbus_opts: [bus: direct_bus])
+
+      direct_invalid_cases =
+        invalid_cases ++
+          [
+            {"_zctest._tcp", [subtype: "_admin", subtype: "_other"]},
+            {"_zctest._tcp", :not_a_keyword_list}
+          ]
+
+      for {type, opts} <- direct_invalid_cases do
+        assert {:error, %Error{reason: :invalid_option}, ^backend_state} =
+                 Zeroconf.Avahi.browse_services(type, opts, backend_state)
+      end
+
+      refute Enum.any?(
+               FakeDBus.trace(direct_bus),
+               &match?({:call, %{member: "ServiceBrowserPrepare"}}, &1)
+             )
+
+      assert FakeDBus.active_objects(direct_bus) == %{}
+      assert :ok = Zeroconf.Avahi.terminate(:normal, backend_state)
+      GenServer.stop(direct_bus)
+    end
+  end
+
+  defp path_for_latest_object(bus, interface) do
+    bus
+    |> FakeDBus.active_objects()
+    |> Enum.filter(fn {_path, obj} -> obj.interface == interface end)
+    |> Enum.map(fn {path, _obj} -> path end)
+    |> Enum.max_by(fn path ->
+      [_, num] = Regex.run(~r/(\d+)$/, path)
+      String.to_integer(num)
+    end)
+  end
+
+  defp active_service_browser_paths_by_type(bus) do
+    active_paths =
+      bus
+      |> FakeDBus.active_objects()
+      |> Enum.filter(fn {_path, obj} -> obj.interface == Messages.service_browser_interface() end)
+      |> Enum.map(fn {path, _obj} -> path end)
+      |> Enum.sort_by(fn path ->
+        [_, num] = Regex.run(~r/(\d+)$/, path)
+        String.to_integer(num)
+      end)
+
+    wire_types =
+      bus
+      |> FakeDBus.trace()
+      |> Enum.flat_map(fn
+        {:call, %{member: "ServiceBrowserPrepare", args: [_, _, wire_type, _, _]}} ->
+          [wire_type]
+
+        _other ->
+          []
+      end)
+      |> Enum.take(-length(active_paths))
+
+    wire_types
+    |> Enum.zip(active_paths)
+    |> Map.new()
+  end
+
   defp refute_any_ref_event(timeout) do
     receive do
       {ref, _} = msg when is_reference(ref) ->

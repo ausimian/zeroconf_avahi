@@ -32,8 +32,8 @@ a finite duration in milliseconds:
 
 ```elixir
 # Bounded lazy stream (opens the Avahi browser on enumeration and ends normally
-# after 3 seconds without a sentinel)
-Zeroconf.browse_services(zc, "_http._tcp", timeout: 3_000)
+# after 3 seconds without a sentinel); pass `subtype:` for portable subtype filtering
+Zeroconf.browse_services(zc, "_http._tcp", subtype: "_admin", timeout: 3_000)
 |> Enum.to_list()
 
 # Immediate message subscription owned by the `:into` recipient (delivers
