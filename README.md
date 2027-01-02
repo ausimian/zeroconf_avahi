@@ -21,6 +21,29 @@ defp deps do
 end
 ```
 
+## Usage
+
+Start `Zeroconf` in your supervision tree (on Linux it auto-selects
+`Zeroconf.Avahi`). Public discovery functions (`browse_services/3`,
+`browse_service_types/2`, `browse_domains/2`, `watch_record/4`) return lazy
+event-payload streams by default, or opt into immediate `{ref, event}` message
+delivery with `into: pid`:
+
+```elixir
+# Lazy event stream (starts the Avahi browser on enumeration and cleans up on halt)
+Zeroconf.browse_services(zc, "_http._tcp")
+|> Enum.take(5)
+
+# Immediate message subscription owned by the `:into` recipient
+{:ok, ref} = Zeroconf.browse_services(zc, "_http._tcp", into: self())
+:ok = Zeroconf.cancel(zc, ref)
+```
+
+Discovery functions use `:into` to designate the message recipient and monitored
+owner (rejecting `:owner`), whereas publishing functions (`register_service/2`,
+`register_alias/4`, `register_record/3`) retain `:owner` for registration
+ownership.
+
 ## Documentation
 
 - [Implementation Plan](https://github.com/ausimian/zeroconf_avahi/blob/main/PLAN.md)

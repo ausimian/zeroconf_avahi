@@ -76,6 +76,26 @@ defmodule Zeroconf.Avahi do
       protocols to at least one.
     * `*_removed` is emitted only when the last contributing protocol for that
       item is removed.
+
+  ## Discovery Delivery Modes
+
+  Public discovery functions (`Zeroconf.browse_services/3`,
+  `Zeroconf.browse_service_types/2`, `Zeroconf.browse_domains/2`, and
+  `Zeroconf.watch_record/4`) default to lazy event-payload streams and opt into
+  immediate `{ref, event}` message subscriptions with `into: pid`:
+
+      # Lazy stream (opens the Avahi browser on enumeration and cleans up on halt)
+      Zeroconf.browse_services(zc, "_http._tcp")
+      |> Enum.take(5)
+
+      # Immediate message subscription owned by the `:into` recipient
+      {:ok, ref} = Zeroconf.browse_services(zc, "_http._tcp", into: self())
+      :ok = Zeroconf.cancel(zc, ref)
+
+  On public discovery functions, `:into` designates the recipient and monitored
+  owner (`:owner` is rejected). Publishing functions
+  (`Zeroconf.register_service/2`, `Zeroconf.register_alias/4`, and
+  `Zeroconf.register_record/3`) retain `:owner` for registration ownership.
   """
 
   @behaviour Zeroconf.Backend
