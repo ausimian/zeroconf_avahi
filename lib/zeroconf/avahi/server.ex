@@ -309,6 +309,12 @@ defmodule Zeroconf.Avahi.Server do
     GenServer.cast(server, {:start_register, token, {:record, spec}, opts, self()})
   end
 
+  @doc "Enqueues a non-blocking browser/watcher start for `token` and delivers `{:avahi_pending_reply, token, result}` to sink."
+  @spec start_watcher(GenServer.server(), term(), handle_kind(), map()) :: :ok
+  def start_watcher(server, token, kind, params) when is_map(params) do
+    GenServer.cast(server, {:start_watcher, token, kind, params, self()})
+  end
+
   @doc "Enqueues a non-blocking `ServiceResolver` for `token` and delivers `{:avahi_pending_reply, token, result}` to sink."
   @spec start_resolve_service_meta(GenServer.server(), term(), map()) :: :ok
   def start_resolve_service_meta(server, token, params) when is_map(params) do
@@ -599,6 +605,14 @@ defmodule Zeroconf.Avahi.Server do
   end
 
   def handle_cast(
+        {:start_watcher, token, _kind, _params, caller_pid},
+        %__MODULE__{connected?: false} = state
+      ) do
+    reply_waiter({:async, effective_sink(state, caller_pid), token}, {:error, :disconnected})
+    {:noreply, state}
+  end
+
+  def handle_cast(
         {:start_resolve_service_meta, token, _params, caller_pid},
         %__MODULE__{connected?: false} = state
       ) do
@@ -617,6 +631,12 @@ defmodule Zeroconf.Avahi.Server do
   def handle_cast({:start_register, token, registration, opts, caller_pid}, state) do
     waiter = {:async, effective_sink(state, caller_pid), token}
     handle_register(state, registration, opts, waiter, caller_pid, token)
+  end
+
+  def handle_cast({:start_watcher, token, kind, params, caller_pid}, state) do
+    sink = effective_sink(state, caller_pid)
+    waiter = {:async, sink, token}
+    {:noreply, start_async_watcher(state, kind, params, sink, waiter)}
   end
 
   def handle_cast({:start_resolve_service_meta, token, params, caller_pid}, state) do
@@ -669,10 +689,10 @@ defmodule Zeroconf.Avahi.Server do
     {:noreply, handle_call_reply(state, token, raw_reply)}
   end
 
-  def handle_info({:DOWN, mon_ref, :process, _pid, reason}, state) do
+  def handle_info({:DOWN, mon_ref, :process, _pid, reason} = msg, state) do
     case :maps.take(mon_ref, state.sync_call_monitors) do
       :error ->
-        {:noreply, state}
+        handle_dbus_info(msg, state)
 
       {token, next_mons} ->
         next_state = %{state | sync_call_monitors: next_mons}
@@ -680,11 +700,15 @@ defmodule Zeroconf.Avahi.Server do
     end
   end
 
-  def handle_info(_msg, %__MODULE__{connected?: false} = state) do
+  def handle_info(msg, state) do
+    handle_dbus_info(msg, state)
+  end
+
+  defp handle_dbus_info(_msg, %__MODULE__{connected?: false} = state) do
     {:noreply, state}
   end
 
-  def handle_info(msg, state) do
+  defp handle_dbus_info(msg, state) do
     case state.dbus.handle_msg(state.conn, msg) do
       {:signal, match_ref, signal} ->
         {:noreply, dispatch_signal(state, match_ref, signal)}
@@ -727,6 +751,61 @@ defmodule Zeroconf.Avahi.Server do
       {:error, reason, next_state} ->
         {:reply, {:error, reason}, next_state}
     end
+  end
+
+  defp start_async_watcher(state, kind, params, sink, waiter) do
+    case build_watcher_prepare(kind, params) do
+      {:ok, prepare_call, interface} ->
+        entry_opts = %{sink: sink, waiter: nil, timeout: :infinity, machine: nil, token: nil}
+
+        case start_prepared_handle(state, kind, prepare_call, interface, entry_opts) do
+          {:ok, handle_id, next_state} ->
+            reply_waiter(waiter, {:ok, handle_id})
+            next_state
+
+          {:error, reason, next_state} ->
+            reply_waiter(waiter, {:error, reason})
+            next_state
+        end
+
+      {:error, reason} ->
+        reply_waiter(waiter, {:error, reason})
+        state
+    end
+  end
+
+  defp build_watcher_prepare(:service_browser, params) do
+    with {:ok, prepare} <- build_browse_services_prepare(params) do
+      {:ok, prepare, Messages.service_browser_interface()}
+    end
+  end
+
+  defp build_watcher_prepare(:service_type_browser, params) do
+    with {:ok, prepare} <- build_browse_service_types_prepare(params) do
+      {:ok, prepare, Messages.service_type_browser_interface()}
+    end
+  end
+
+  defp build_watcher_prepare(:domain_browser, params) do
+    with {:ok, prepare} <- build_browse_domains_prepare(params) do
+      {:ok, prepare, Messages.domain_browser_interface()}
+    end
+  end
+
+  defp build_watcher_prepare(:record_browser, params) do
+    with {:ok, prepare} <- build_watch_record_prepare(params) do
+      {:ok, prepare, Messages.record_browser_interface()}
+    end
+  end
+
+  defp build_watcher_prepare(:host_name_resolver, params) do
+    with {:ok, prepare} <- build_watch_host_prepare(params) do
+      {:ok, prepare, Messages.host_name_resolver_interface()}
+    end
+  end
+
+  defp build_watcher_prepare(other, _params) do
+    {:error, {:invalid_option, {:watcher, other}}}
   end
 
   defp handle_resolve_service_meta(state, params, waiter, token) do
@@ -1493,10 +1572,7 @@ defmodule Zeroconf.Avahi.Server do
         end
 
       :error ->
-        case Map.fetch(state.handles, token) do
-          {:ok, entry} -> cancel_handle_entry(state, entry, false)
-          :error -> state
-        end
+        state
     end
   end
 

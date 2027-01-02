@@ -86,6 +86,7 @@ defmodule Zeroconf.Avahi do
           {:register_service, String.t()}
           | :register_alias
           | :register_record
+          | {:watcher, handle_kind()}
           | :resolve_service_meta
           | :resolve_address
 
@@ -269,9 +270,7 @@ defmodule Zeroconf.Avahi do
       flags: 0
     }
 
-    start_watcher(state, :service_browser, fn timeout ->
-      Server.browse_services(state.server, params, timeout)
-    end)
+    start_watcher(state, :service_browser, params)
   end
 
   @impl Zeroconf.Backend
@@ -283,9 +282,7 @@ defmodule Zeroconf.Avahi do
       flags: 0
     }
 
-    start_watcher(state, :service_type_browser, fn timeout ->
-      Server.browse_service_types(state.server, params, timeout)
-    end)
+    start_watcher(state, :service_type_browser, params)
   end
 
   @impl Zeroconf.Backend
@@ -300,9 +297,7 @@ defmodule Zeroconf.Avahi do
       flags: 0
     }
 
-    start_watcher(state, :domain_browser, fn timeout ->
-      Server.browse_domains(state.server, params, timeout)
-    end)
+    start_watcher(state, :domain_browser, params)
   end
 
   @impl Zeroconf.Backend
@@ -318,9 +313,7 @@ defmodule Zeroconf.Avahi do
         flags: 0
       }
 
-      start_watcher(state, :record_browser, fn timeout ->
-        Server.watch_record(state.server, params, timeout)
-      end)
+      start_watcher(state, :record_browser, params)
     else
       {:error, reason} ->
         {:error, to_error(reason), state}
@@ -339,9 +332,7 @@ defmodule Zeroconf.Avahi do
       flags: 0
     }
 
-    start_watcher(state, :host_name_resolver, fn timeout ->
-      Server.watch_host(state.server, params, timeout)
-    end)
+    start_watcher(state, :host_name_resolver, params)
   end
 
   @impl Zeroconf.Backend
@@ -416,7 +407,7 @@ defmodule Zeroconf.Avahi do
   def handle_info({:avahi_pending_reply, token, raw_result}, %__MODULE__{} = state) do
     case Map.pop(state.pending, token) do
       {nil, _pending} ->
-        maybe_cancel_late_registration(state, raw_result)
+        maybe_cancel_late_handle(state, raw_result)
         {:ok, [], state}
 
       {kind, next_pending} ->
@@ -480,6 +471,10 @@ defmodule Zeroconf.Avahi do
     {:ok, [{:pending_reply, token, {:handle, handle_id}}], put_handle(state, handle_id, :record)}
   end
 
+  defp translate_pending_reply(state, token, {:watcher, kind}, {:ok, handle_id}) do
+    {:ok, [{:pending_reply, token, {:handle, handle_id}}], put_handle(state, handle_id, kind)}
+  end
+
   defp translate_pending_reply(state, token, :resolve_service_meta, {:ok, found}) do
     result =
       case found.txt |> normalize_found_txt() |> Txt.decode_entries() do
@@ -516,15 +511,23 @@ defmodule Zeroconf.Avahi do
     {:ok, [{:pending_reply, token, {:error, to_error(reason)}}], state}
   end
 
-  defp maybe_cancel_late_registration(state, {:ok, handle_id, _registration}) do
+  defp maybe_cancel_late_handle(state, {:ok, handle_id, _registration}) do
+    cancel_inactive_handle(state, handle_id)
+  end
+
+  defp maybe_cancel_late_handle(state, {:ok, handle_id}) do
+    cancel_inactive_handle(state, handle_id)
+  end
+
+  defp maybe_cancel_late_handle(_state, _other), do: :ok
+
+  defp cancel_inactive_handle(state, handle_id) do
     if not Map.has_key?(state.active_handles, handle_id) do
       :ok = Server.cancel_async(state.server, handle_id)
     end
 
     :ok
   end
-
-  defp maybe_cancel_late_registration(_state, _other), do: :ok
 
   defp put_pending(state, token, kind) do
     %{state | pending: Map.put(state.pending, token, kind)}
@@ -614,16 +617,10 @@ defmodule Zeroconf.Avahi do
   # Helpers
   # ---------------------------------------------------------------------------
 
-  defp start_watcher(state, kind, start_fun) do
-    gen_timeout = call_timeout_with_grace(state.call_timeout)
-
-    case safe_call(fn -> start_fun.(gen_timeout) end) do
-      {:ok, handle_id} ->
-        {:ok, handle_id, put_handle(state, handle_id, kind)}
-
-      {:error, reason} ->
-        {:error, to_error(reason), state}
-    end
+  defp start_watcher(state, kind, params) do
+    token = make_ref()
+    :ok = Server.start_watcher(state.server, token, kind, params)
+    {:pending, token, put_pending(state, token, {:watcher, kind})}
   end
 
   defp put_handle(state, handle_id, kind) do

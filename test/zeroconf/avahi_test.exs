@@ -1075,6 +1075,145 @@ defmodule Zeroconf.AvahiTest do
       wait_until(fn -> not Map.has_key?(FakeDBus.active_objects(bus), abandoned_eg_path) end)
       assert FakeDBus.active_objects(bus) == %{}
     end
+
+    @tag :capture_log
+    test "DBus connection :DOWN message triggers disconnect and fails pending infinite requests" do
+      defmodule DownDisconnectingDBus do
+        @behaviour Zeroconf.Avahi.DBus
+        alias Zeroconf.Avahi.Test.FakeDBus
+
+        @impl true
+        def connect(opts) do
+          with {:ok, inner} <- FakeDBus.connect(opts) do
+            {:ok, %{inner: inner, conn_mon: Keyword.fetch!(opts, :conn_mon)}}
+          end
+        end
+
+        @impl true
+        def close(%{inner: inner}), do: FakeDBus.close(inner)
+        @impl true
+        def call(%{inner: inner}, call, timeout), do: FakeDBus.call(inner, call, timeout)
+        @impl true
+        def add_match(%{inner: inner}, rule), do: FakeDBus.add_match(inner, rule)
+        @impl true
+        def remove_match(%{inner: inner}, ref), do: FakeDBus.remove_match(inner, ref)
+
+        @impl true
+        def start_call(%{inner: inner}, call, timeout, tok),
+          do: FakeDBus.start_call(inner, call, timeout, tok)
+
+        @impl true
+        def cancel_call(%{inner: inner}, ref), do: FakeDBus.cancel_call(inner, ref)
+
+        @impl true
+        def handle_msg(%{conn_mon: mon}, {:DOWN, mon, :process, _pid, reason}) do
+          {:disconnected, {:dbus_down, reason}}
+        end
+
+        def handle_msg(%{inner: inner}, msg), do: FakeDBus.handle_msg(inner, msg)
+      end
+
+      Process.flag(:trap_exit, true)
+      {:ok, bus} = FakeDBus.start_link()
+      parent = self()
+      FakeDBus.set_script(bus, "ResolveAddress", [{:stall, parent}])
+
+      conn_mon = make_ref()
+
+      {:ok, zc} =
+        Zeroconf.start_link(
+          backend: Zeroconf.Avahi,
+          backend_opts: [
+            dbus: DownDisconnectingDBus,
+            dbus_opts: [bus: bus, conn_mon: conn_mon]
+          ]
+        )
+
+      zc_mon = Process.monitor(zc)
+      avahi_server = :sys.get_state(zc).backend_state.server
+
+      t_addr =
+        Task.async(fn -> Zeroconf.resolve_address(zc, {192, 168, 1, 50}, timeout: :infinity) end)
+
+      assert_receive {:fake_dbus_stalled_call, _call_ref, _cid, _pid, _tok}
+
+      # Deliver a transport-owned :DOWN (non-sync-worker monitor) directly to Avahi.Server.
+      send(avahi_server, {:DOWN, conn_mon, :process, self(), :closed})
+
+      assert {:error, %Error{reason: :disconnected}} = Task.await(t_addr, 2_000)
+
+      assert_receive {:DOWN, ^zc_mon, :process, ^zc, {:disconnected, {:dbus_down, :closed}}},
+                     2_000
+    end
+
+    test "concurrent browse_services with short timeout behind slow resolver setup leaks zero ServiceBrowsers" do
+      defmodule SlowResolverSetupDBus do
+        @behaviour Zeroconf.Avahi.DBus
+        alias Zeroconf.Avahi.Codec.Messages
+        alias Zeroconf.Avahi.Test.FakeDBus
+
+        @impl true
+        def connect(opts), do: FakeDBus.connect(opts)
+        @impl true
+        def close(conn), do: FakeDBus.close(conn)
+
+        @impl true
+        def call(conn, %{member: member} = method_call, timeout) do
+          if member in ["ServiceResolverPrepare", "Start"] do
+            Process.sleep(60)
+          end
+
+          FakeDBus.call(conn, method_call, timeout)
+        end
+
+        @impl true
+        def add_match(conn, rule) do
+          if Map.get(rule, :interface) == Messages.service_resolver_interface() do
+            Process.sleep(60)
+          end
+
+          FakeDBus.add_match(conn, rule)
+        end
+
+        @impl true
+        def remove_match(conn, ref), do: FakeDBus.remove_match(conn, ref)
+        @impl true
+        def handle_msg(conn, msg), do: FakeDBus.handle_msg(conn, msg)
+        @impl true
+        def start_call(conn, call, timeout, tok),
+          do: FakeDBus.start_call(conn, call, timeout, tok)
+
+        @impl true
+        def cancel_call(conn, ref), do: FakeDBus.cancel_call(conn, ref)
+      end
+
+      {:ok, bus} = FakeDBus.start_link()
+
+      {:ok, zc} =
+        Zeroconf.start_link(
+          backend: Zeroconf.Avahi,
+          backend_opts: [dbus: SlowResolverSetupDBus, dbus_opts: [bus: bus], call_timeout: 500]
+        )
+
+      inst = %Instance{name: "SlowRes", type: "_http._tcp", domain: "local", interface_index: 2}
+
+      # Start slow ServiceResolver setup (~180ms), then immediately issue a browse_services with a 30ms timeout.
+      t_res = Task.async(fn -> Zeroconf.resolve_service(zc, inst, timeout: 40) end)
+      Process.sleep(10)
+
+      assert {:error, %Error{reason: :timeout, detail: :browse_services}} =
+               Zeroconf.Server.browse_services(zc, "_http._tcp", [], 30)
+
+      assert {:error, %Error{reason: :timeout}} = Task.await(t_res, 2_000)
+
+      # Once Avahi.Server drains the delayed setup + late-handle cancel, ZERO browsers or resolvers leak!
+      wait_until(fn -> FakeDBus.active_objects(bus) == %{} end, 100)
+      state = :sys.get_state(zc)
+      assert state.registry.refs == %{}
+      assert state.pending == %{}
+      assert state.backend_state.active_handles == %{}
+      assert state.backend_state.pending == %{}
+    end
   end
 
   defp path_for(objects, interface) do
