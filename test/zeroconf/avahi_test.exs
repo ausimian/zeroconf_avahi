@@ -352,6 +352,200 @@ defmodule Zeroconf.AvahiTest do
       assert_clean_server_state(bus2, zc2, avahi_server2)
     end
 
+    test "overlapping update_record calls serialize per handle so timed-out A + colliding B restore original record" do
+      {bus, zc} = start_zeroconf(backend_opts: [call_timeout: 5_000])
+      avahi_server = :sys.get_state(zc).backend_state.server
+      parent = self()
+
+      assert {:ok, ref} = Zeroconf.register_alias(zc, "overlap.local", {192, 0, 2, 1}, ttl: 120)
+
+      # Block Commit for Update A, and make AddRecord collide specifically on Update B (192.0.2.3).
+      FakeDBus.set_script(bus, "Commit", [
+        {:callback,
+         fn %{path: path}, st ->
+           send(parent, {:commit_a_entered, self()})
+
+           receive do
+             :proceed_commit_a -> :ok
+           end
+
+           signal = %{
+             path: path,
+             interface: Messages.entry_group_interface(),
+             member: "StateChanged",
+             body: [Flags.entry_group_established(), ""]
+           }
+
+           Enum.each(st.matches, fn {mref, %{conn_id: cid, owner: owner, rule: rule}} ->
+             if Map.get(rule, :path) == path and
+                  Map.get(rule, :interface) == Messages.entry_group_interface() do
+               send(owner, {:fake_dbus_signal, cid, mref, signal})
+             end
+           end)
+
+           {{:ok, []}, st}
+         end}
+      ])
+
+      FakeDBus.set_script(
+        bus,
+        "AddRecord",
+        {:callback,
+         fn %{args: [_, _, _, _, _, _, _, rdata]} = _call, st ->
+           if rdata == [192, 0, 2, 3] do
+             {{:error, {:dbus_error, {Messages.collision_error(), "Update B collision"}}}, st}
+           else
+             {{:ok, []}, st}
+           end
+         end}
+      )
+
+      # Start Update A with a tight 50ms timeout so it expires while zc is suspended.
+      task_a =
+        Task.async(fn ->
+          Zeroconf.Server.update_record(zc, ref, <<192, 0, 2, 2>>, [ttl: 61], 50)
+        end)
+
+      assert_receive {:commit_a_entered, bus_pid_a}
+
+      # Start overlapping Update B while Update A is still pending -> must queue in Zeroconf.Avahi.
+      task_b =
+        Task.async(fn ->
+          Zeroconf.Server.update_record(zc, ref, <<192, 0, 2, 3>>, [ttl: 62], 2_000)
+        end)
+
+      wait_until(fn ->
+        :sys.get_state(zc).backend_state.update_queues != %{}
+      end)
+
+      # Suspend zc, let Avahi.Server establish Update A (192.0.2.2 TTL 61) and queue :ok in zc's
+      # mailbox, let A's 50ms deadline expire, then resume zc.
+      :sys.suspend(zc)
+
+      try do
+        send(bus_pid_a, :proceed_commit_a)
+
+        wait_until(fn ->
+          case Map.values(:sys.get_state(avahi_server).handles) do
+            [%{record_update: nil, last_update: {_tok, _old}, machine: m}] ->
+              elem(m.registration, 1).rdata == <<192, 0, 2, 2>>
+
+            _ ->
+              false
+          end
+        end)
+
+        Process.sleep(80)
+      after
+        :sys.resume(zc)
+      end
+
+      assert {:error, %Error{reason: :timeout}} = Task.await(task_a, 2_000)
+      assert {:error, %Error{reason: :collision}} = Task.await(task_b, 2_000)
+
+      # Final published record MUST be the original 192.0.2.1 TTL 120 (NOT unaccepted 192.0.2.2!).
+      wait_until(fn ->
+        case Map.values(:sys.get_state(avahi_server).handles) do
+          [%{record_update: nil, machine: m}] ->
+            spec = elem(m.registration, 1)
+            spec.rdata == <<192, 0, 2, 1>> and spec.ttl == 120
+
+          _ ->
+            false
+        end
+      end)
+
+      assert :ok = Zeroconf.cancel(zc, ref)
+      assert_clean_server_state(bus, zc, avahi_server)
+    end
+
+    test "core complete_pending/5 rejecting an adapter-accepted :ok triggers cancel_pending rollback" do
+      {bus, zc} = start_zeroconf(backend_opts: [call_timeout: 5_000])
+      avahi_server = :sys.get_state(zc).backend_state.server
+      parent = self()
+
+      assert {:ok, ref} =
+               Zeroconf.register_alias(zc, "core-reject.local", {192, 0, 2, 1}, ttl: 120)
+
+      [orig_path] = Map.keys(FakeDBus.active_objects(bus))
+
+      FakeDBus.set_script(bus, "Commit", [
+        {:callback,
+         fn %{path: path}, st ->
+           send(parent, {:commit_entered, self()})
+
+           receive do
+             :proceed_commit -> :ok
+           end
+
+           signal = %{
+             path: path,
+             interface: Messages.entry_group_interface(),
+             member: "StateChanged",
+             body: [Flags.entry_group_established(), ""]
+           }
+
+           Enum.each(st.matches, fn {mref, %{conn_id: cid, owner: owner, rule: rule}} ->
+             if Map.get(rule, :path) == path and
+                  Map.get(rule, :interface) == Messages.entry_group_interface() do
+               send(owner, {:fake_dbus_signal, cid, mref, signal})
+             end
+           end)
+
+           {{:ok, []}, st}
+         end}
+      ])
+
+      caller =
+        spawn(fn ->
+          Zeroconf.update_record(zc, ref, <<192, 0, 2, 2>>, ttl: 61)
+        end)
+
+      caller_mon = Process.monitor(caller)
+      assert_receive {:commit_entered, bus_pid}
+
+      # Suspend zc BEFORE Commit establishes, let Avahi.Server establish 192.0.2.2 and enqueue
+      # {:avahi_pending_reply, token, :ok} into zc's mailbox BEFORE caller dies so the :ok reply
+      # is processed ahead of :DOWN. Zeroconf.Avahi sees a non-expired deadline and emits
+      # {:pending_reply, token, :ok}; core complete_pending/5 sees not alive_local?(caller) and
+      # synchronously invokes Zeroconf.Avahi.cancel_pending/2, which must roll back via
+      # recent_update_tokens!
+      :sys.suspend(zc)
+
+      try do
+        send(bus_pid, :proceed_commit)
+
+        wait_until(fn ->
+          case Map.values(:sys.get_state(avahi_server).handles) do
+            [%{record_update: nil, last_update: {_tok, _old}, machine: m}] ->
+              elem(m.registration, 1).rdata == <<192, 0, 2, 2>>
+
+            _ ->
+              false
+          end
+        end)
+
+        Process.exit(caller, :kill)
+        assert_receive {:DOWN, ^caller_mon, :process, ^caller, :killed}
+      after
+        :sys.resume(zc)
+      end
+
+      wait_until(fn ->
+        case Map.values(:sys.get_state(avahi_server).handles) do
+          [%{path: path, record_update: nil, machine: m}] when path != orig_path ->
+            spec = elem(m.registration, 1)
+            spec.rdata == <<192, 0, 2, 1>> and spec.ttl == 120
+
+          _ ->
+            false
+        end
+      end)
+
+      assert :ok = Zeroconf.cancel(zc, ref)
+      assert_clean_server_state(bus, zc, avahi_server)
+    end
+
     test "register_alias async EntryGroup StateChanged collision returns {:error, :collision} and frees group" do
       {bus, zc} = start_zeroconf(bus_opts: [auto_establish?: false])
 
@@ -6416,6 +6610,9 @@ defmodule Zeroconf.AvahiTest do
     assert zc_state.backend_state.pending == %{}
     assert zc_state.backend_state.pending_child_tokens == %{}
     assert zc_state.backend_state.pending_host_handles == %{}
+    assert zc_state.backend_state.active_updates == %{}
+    assert zc_state.backend_state.update_queues == %{}
+    assert zc_state.backend_state.recent_update_tokens == %{}
 
     assert server_state.handles == %{}
     assert server_state.by_path == %{}

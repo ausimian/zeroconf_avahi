@@ -201,10 +201,13 @@ defmodule Zeroconf.Avahi do
           {:register_service, String.t()}
           | :register_record
           | {:update_record, Server.handle_id()}
+          | {:queued_update_record, Server.handle_id()}
           | {:watcher, watcher_kind()}
           | {:host_watch, pending_host_watch()}
           | :resolve_service_meta
           | :resolve_address
+
+  @type queued_update :: {pending_token(), binary(), pos_integer(), deadline()}
 
   @type pending_entry :: %{
           kind: pending_kind(),
@@ -229,7 +232,10 @@ defmodule Zeroconf.Avahi do
           tracked_items: %{optional(Server.handle_id()) => tracked_items()},
           pending: %{optional(pending_token()) => pending_entry()},
           pending_child_tokens: %{optional(pending_token()) => pending_token()},
-          pending_host_handles: %{optional(Server.handle_id()) => pending_token()}
+          pending_host_handles: %{optional(Server.handle_id()) => pending_token()},
+          active_updates: %{optional(Server.handle_id()) => pending_token()},
+          update_queues: %{optional(Server.handle_id()) => [queued_update()]},
+          recent_update_tokens: %{optional(pending_token()) => Server.handle_id()}
         }
 
   defstruct [
@@ -240,7 +246,10 @@ defmodule Zeroconf.Avahi do
     tracked_items: %{},
     pending: %{},
     pending_child_tokens: %{},
-    pending_host_handles: %{}
+    pending_host_handles: %{},
+    active_updates: %{},
+    update_queues: %{},
+    recent_update_tokens: %{}
   ]
 
   # ---------------------------------------------------------------------------
@@ -467,16 +476,40 @@ defmodule Zeroconf.Avahi do
       {:error, to_error(:timeout), state}
     else
       token = make_ref()
-      :ok = Server.start_update_record(state.server, token, handle_id, rdata, ttl, deadline)
 
-      {:pending, token,
-       put_pending(
-         state,
-         token,
-         {:update_record, handle_id},
-         deadline,
-         @pending_timeout_grace
-       )}
+      if Map.has_key?(state.active_updates, handle_id) do
+        item = {token, rdata, ttl, deadline}
+
+        queued_state = %{
+          state
+          | update_queues: Map.update(state.update_queues, handle_id, [item], &(&1 ++ [item]))
+        }
+
+        {:pending, token,
+         put_pending(
+           queued_state,
+           token,
+           {:queued_update_record, handle_id},
+           deadline,
+           @pending_timeout_grace
+         )}
+      else
+        :ok = Server.start_update_record(state.server, token, handle_id, rdata, ttl, deadline)
+
+        active_state = %{
+          state
+          | active_updates: Map.put(state.active_updates, handle_id, token)
+        }
+
+        {:pending, token,
+         put_pending(
+           active_state,
+           token,
+           {:update_record, handle_id},
+           deadline,
+           @pending_timeout_grace
+         )}
+      end
     end
   end
 
@@ -651,12 +684,23 @@ defmodule Zeroconf.Avahi do
   def cancel_pending(token, %__MODULE__{} = state) do
     case Map.pop(state.pending, token) do
       {nil, _pending} ->
-        {:retired, state}
+        cancel_recent_update_token(state, token)
 
       {entry, next_pending} ->
         cancel_timer_safe(entry.timer_ref)
         next_state = cancel_pending_entry(%{state | pending: next_pending}, token, entry)
         {:retired, next_state}
+    end
+  end
+
+  defp cancel_recent_update_token(state, token) do
+    case Map.pop(state.recent_update_tokens, token) do
+      {nil, _recent} ->
+        {:retired, state}
+
+      {handle_id, next_recent} ->
+        :ok = Server.rollback_update_async(state.server, handle_id, token)
+        {:retired, %{state | recent_update_tokens: next_recent}}
     end
   end
 
@@ -699,6 +743,23 @@ defmodule Zeroconf.Avahi do
     end
   end
 
+  def handle_info({:avahi_drain_update_queue, handle_id, completed_token}, %__MODULE__{} = state) do
+    next_state = %{
+      state
+      | recent_update_tokens: Map.delete(state.recent_update_tokens, completed_token)
+    }
+
+    if Map.get(next_state.active_updates, handle_id) == completed_token do
+      drain_next_update(
+        %{next_state | active_updates: Map.delete(next_state.active_updates, handle_id)},
+        handle_id,
+        []
+      )
+    else
+      {:ok, [], next_state}
+    end
+  end
+
   def handle_info({:avahi_event, handle_id, raw_event}, %__MODULE__{} = state) do
     handle_avahi_event(state, handle_id, raw_event)
   end
@@ -736,8 +797,20 @@ defmodule Zeroconf.Avahi do
     {:ok, [{:pending_reply, token, {:handle, handle_id}}], put_handle(state, handle_id, :record)}
   end
 
-  defp translate_pending_reply(state, token, {:update_record, _handle_id}, :ok) do
-    {:ok, [{:pending_reply, token, :ok}], state}
+  defp translate_pending_reply(state, token, {:update_record, handle_id}, :ok) do
+    schedule_drain_update_queue(handle_id, token)
+
+    next_state = %{
+      state
+      | recent_update_tokens: Map.put(state.recent_update_tokens, token, handle_id)
+    }
+
+    {:ok, [{:pending_reply, token, :ok}], next_state}
+  end
+
+  defp translate_pending_reply(state, token, {:update_record, handle_id}, {:error, reason}) do
+    schedule_drain_update_queue(handle_id, token)
+    {:ok, [{:pending_reply, token, {:error, to_error(reason)}}], state}
   end
 
   defp translate_pending_reply(state, token, {:watcher, kind}, {:ok, handle_id}) do
@@ -806,6 +879,7 @@ defmodule Zeroconf.Avahi do
 
   defp cleanup_expired_direct_reply(state, token, {:update_record, handle_id}, :ok) do
     :ok = Server.rollback_update_async(state.server, handle_id, token)
+    schedule_drain_update_queue(handle_id, token)
   end
 
   defp cleanup_expired_direct_reply(state, _token, _kind, raw_result) do
@@ -942,9 +1016,98 @@ defmodule Zeroconf.Avahi do
     cleanup_pending_host_watch(state, hw)
   end
 
+  defp cancel_pending_entry(state, token, %{kind: {:queued_update_record, handle_id}}) do
+    remove_queued_update(state, handle_id, token)
+  end
+
+  defp cancel_pending_entry(state, token, %{kind: {:update_record, handle_id}}) do
+    :ok = Server.cancel_pending_async(state.server, token)
+    schedule_drain_update_queue(handle_id, token)
+    state
+  end
+
   defp cancel_pending_entry(state, token, _entry) do
     :ok = Server.cancel_pending_async(state.server, token)
     state
+  end
+
+  defp schedule_drain_update_queue(handle_id, token) do
+    send(self(), {:avahi_drain_update_queue, handle_id, token})
+    :ok
+  end
+
+  defp remove_queued_update(state, handle_id, token) do
+    case Map.fetch(state.update_queues, handle_id) do
+      :error ->
+        state
+
+      {:ok, queue} ->
+        remaining = Enum.reject(queue, fn {q_token, _, _, _} -> q_token == token end)
+        put_update_queue(state, handle_id, remaining)
+    end
+  end
+
+  defp put_update_queue(state, handle_id, []) do
+    %{state | update_queues: Map.delete(state.update_queues, handle_id)}
+  end
+
+  defp put_update_queue(state, handle_id, queue) do
+    %{state | update_queues: Map.put(state.update_queues, handle_id, queue)}
+  end
+
+  defp drain_next_update(state, handle_id, rev_events) do
+    case Map.get(state.update_queues, handle_id, []) do
+      [] ->
+        {:ok, Enum.reverse(rev_events), put_update_queue(state, handle_id, [])}
+
+      [{q_token, q_rdata, q_ttl, q_deadline} | rest] ->
+        next_state = put_update_queue(state, handle_id, rest)
+
+        dispatch_queued_update(
+          next_state,
+          handle_id,
+          q_token,
+          q_rdata,
+          q_ttl,
+          q_deadline,
+          rev_events
+        )
+    end
+  end
+
+  defp dispatch_queued_update(state, handle_id, q_token, q_rdata, q_ttl, q_deadline, rev_events) do
+    case Map.fetch(state.pending, q_token) do
+      :error ->
+        drain_next_update(state, handle_id, rev_events)
+
+      {:ok, q_entry} ->
+        if deadline_expired?(q_deadline) do
+          cancel_timer_safe(q_entry.timer_ref)
+          popped = %{state | pending: Map.delete(state.pending, q_token)}
+          ev = {:pending_reply, q_token, {:error, to_error(:timeout)}}
+          drain_next_update(popped, handle_id, [ev | rev_events])
+        else
+          promoted_entry = %{q_entry | kind: {:update_record, handle_id}}
+
+          :ok =
+            Server.start_update_record(
+              state.server,
+              q_token,
+              handle_id,
+              q_rdata,
+              q_ttl,
+              q_deadline
+            )
+
+          dispatched = %{
+            state
+            | pending: Map.put(state.pending, q_token, promoted_entry),
+              active_updates: Map.put(state.active_updates, handle_id, q_token)
+          }
+
+          {:ok, Enum.reverse(rev_events), dispatched}
+        end
+    end
   end
 
   defp cleanup_pending_host_watch(state, hw) do
@@ -974,7 +1137,10 @@ defmodule Zeroconf.Avahi do
         tracked_items: %{},
         pending: %{},
         pending_child_tokens: %{},
-        pending_host_handles: %{}
+        pending_host_handles: %{},
+        active_updates: %{},
+        update_queues: %{},
+        recent_update_tokens: %{}
     }
   end
 
@@ -1370,7 +1536,6 @@ defmodule Zeroconf.Avahi do
   defp deadline_expired?(:infinity), do: false
   defp deadline_expired?(deadline) when is_integer(deadline), do: now_ms() >= deadline
 
-  defp remaining_ms(:infinity), do: :infinity
   defp remaining_ms(deadline) when is_integer(deadline), do: max(deadline - now_ms(), 0)
 
   defp remaining_ms_with_grace(:infinity, _grace), do: :infinity
@@ -1433,10 +1598,24 @@ defmodule Zeroconf.Avahi do
   end
 
   defp delete_handle(state, handle_id) do
+    {queued, next_queues} = Map.pop(state.update_queues, handle_id, [])
+
+    Enum.each(queued, fn {q_token, _rdata, _ttl, _deadline} ->
+      send(self(), {:avahi_pending_reply, q_token, {:error, :not_found}})
+    end)
+
+    next_recent =
+      state.recent_update_tokens
+      |> Enum.reject(fn {_tok, hid} -> hid == handle_id end)
+      |> Map.new()
+
     %{
       state
       | active_handles: Map.delete(state.active_handles, handle_id),
-        tracked_items: Map.delete(state.tracked_items, handle_id)
+        tracked_items: Map.delete(state.tracked_items, handle_id),
+        active_updates: Map.delete(state.active_updates, handle_id),
+        update_queues: next_queues,
+        recent_update_tokens: next_recent
     }
   end
 

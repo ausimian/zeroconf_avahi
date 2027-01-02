@@ -584,6 +584,117 @@ defmodule Zeroconf.Avahi.ServerTest do
       :ok = Server.stop(server)
     end
 
+    test "async start_update_record during background rollback defers until original record restores" do
+      {bus, server} = start_server(bus_opts: [auto_establish?: false], sink: self())
+
+      reg_task =
+        Task.async(fn ->
+          Server.register_record(server, %{
+            name: "defer.local",
+            class: Flags.dns_class_in(),
+            type: Flags.dns_type_a(),
+            ttl: 120,
+            rdata: <<192, 0, 2, 1>>
+          })
+        end)
+
+      wait_until(fn -> map_size(FakeDBus.active_objects(bus)) == 1 end)
+      [path1] = Map.keys(FakeDBus.active_objects(bus))
+
+      FakeDBus.emit_signal(
+        bus,
+        path1,
+        Messages.entry_group_interface(),
+        "StateChanged",
+        [Flags.entry_group_established(), ""]
+      )
+
+      assert {:ok, rec_id, {:record, _}} = Task.await(reg_task, 2_000)
+
+      tok_a = make_ref()
+      :ok = Server.start_update_record(server, tok_a, rec_id, <<192, 0, 2, 2>>, 61, :infinity)
+
+      wait_until(fn ->
+        match?(%{record_update: %{phase: :updating}}, :sys.get_state(server).handles[rec_id])
+      end)
+
+      assert :ok = Server.cancel_pending(server, tok_a)
+
+      wait_until(fn ->
+        match?(
+          %{record_update: %{phase: :rolling_back}, waiter: nil},
+          :sys.get_state(server).handles[rec_id]
+        )
+      end)
+
+      rb_path = :sys.get_state(server).handles[rec_id].path
+      assert rb_path != path1
+
+      tok_b = make_ref()
+      :ok = Server.start_update_record(server, tok_b, rec_id, <<192, 0, 2, 3>>, 62, :infinity)
+
+      wait_until(fn ->
+        match?(%{deferred_update: %{token: ^tok_b}}, :sys.get_state(server).handles[rec_id])
+      end)
+
+      FakeDBus.emit_signal(
+        bus,
+        rb_path,
+        Messages.entry_group_interface(),
+        "StateChanged",
+        [Flags.entry_group_established(), ""]
+      )
+
+      wait_until(fn ->
+        match?(
+          %{
+            deferred_update: nil,
+            record_update: %{
+              phase: :updating,
+              old_spec: %{rdata: <<192, 0, 2, 1>>, ttl: 120},
+              new_spec: %{rdata: <<192, 0, 2, 3>>, ttl: 62}
+            }
+          },
+          :sys.get_state(server).handles[rec_id]
+        )
+      end)
+
+      FakeDBus.emit_signal(
+        bus,
+        rb_path,
+        Messages.entry_group_interface(),
+        "StateChanged",
+        [Flags.entry_group_collision(), "Update B collision"]
+      )
+
+      wait_until(fn ->
+        match?(
+          %{record_update: %{phase: :rolling_back}},
+          :sys.get_state(server).handles[rec_id]
+        )
+      end)
+
+      rb_path_b = :sys.get_state(server).handles[rec_id].path
+      assert rb_path_b != rb_path
+
+      FakeDBus.emit_signal(
+        bus,
+        rb_path_b,
+        Messages.entry_group_interface(),
+        "StateChanged",
+        [Flags.entry_group_established(), ""]
+      )
+
+      assert_receive {:avahi_pending_reply, ^tok_b, {:error, :collision}}, 2_000
+      final_spec = :sys.get_state(server).handles[rec_id].machine.registration |> elem(1)
+      assert final_spec.rdata == <<192, 0, 2, 1>>
+      assert final_spec.ttl == 120
+
+      assert :ok = Server.cancel(server, rec_id)
+      assert FakeDBus.active_objects(bus) == %{}
+      :ok = Server.stop(server)
+    end
+
     test "stalled commit times out cleanly under default opts and frees EntryGroup" do
       {bus, server} = start_server(bus_opts: [auto_establish?: false], call_timeout: 30)
 

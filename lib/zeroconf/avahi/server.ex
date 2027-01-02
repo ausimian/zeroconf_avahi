@@ -56,6 +56,15 @@ defmodule Zeroconf.Avahi.Server do
 
   @type last_update :: {term(), EntryGroup.record_spec()} | nil
 
+  @type deferred_record_update :: %{
+          rdata: binary(),
+          ttl: pos_integer(),
+          deadline: deadline(),
+          waiter: waiter(),
+          token: term(),
+          timer_ref: handle_timer()
+        }
+
   @type record_update_state :: %{
           phase: :updating | :rolling_back,
           old_spec: EntryGroup.record_spec(),
@@ -77,6 +86,7 @@ defmodule Zeroconf.Avahi.Server do
           machine: EntryGroup.t() | nil,
           record_update: record_update_state() | nil,
           last_update: last_update(),
+          deferred_update: deferred_record_update() | nil,
           txt_version: non_neg_integer()
         }
 
@@ -792,6 +802,18 @@ defmodule Zeroconf.Avahi.Server do
       {:ok, %{timer_ref: {^timer_tag, _ref}, waiter: waiter} = entry} when waiter != nil ->
         next_state = timeout_handle_entry(state, entry)
         {:noreply, next_state}
+
+      _other ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_info({:deferred_update_timeout, handle_id, timer_tag}, state) do
+    case Map.fetch(state.handles, handle_id) do
+      {:ok, %{deferred_update: %{timer_ref: {^timer_tag, _ref}} = def_upd} = entry} ->
+        reply_pending_terminal(def_upd.waiter, def_upd.token, {:error, :timeout})
+        cleared = delete_token_key(state, def_upd.token)
+        {:noreply, put_entry(cleared, %{entry | deferred_update: nil})}
 
       _other ->
         {:noreply, state}
@@ -1655,7 +1677,6 @@ defmodule Zeroconf.Avahi.Server do
   defp update_reply(false, _ver), do: :ok
 
   defp next_txt_version(ver, {:update_txt, _txt}), do: ver + 1
-  defp next_txt_version(ver, _event), do: ver
 
   defp handle_record_update(state, handle_id, rdata, ttl, deadline, waiter, token) do
     case consume_pending_cancel(token) do
@@ -1670,10 +1691,18 @@ defmodule Zeroconf.Avahi.Server do
 
   defp start_validated_record_update(state, handle_id, rdata, ttl, deadline, waiter, token) do
     with :ok <- validate_deadline(deadline, :deadline),
-         :ok <- check_not_expired(deadline),
-         {:ok, entry, old_spec, new_spec} <-
-           fetch_updatable_record(state, handle_id, rdata, ttl) do
-      execute_record_update(state, entry, old_spec, new_spec, deadline, waiter, token)
+         :ok <- check_not_expired(deadline) do
+      case fetch_updatable_record(state, handle_id, rdata, ttl, token) do
+        {:ok, entry, old_spec, new_spec} ->
+          execute_record_update(state, entry, old_spec, new_spec, deadline, waiter, token)
+
+        {:defer, entry} ->
+          defer_record_update(state, entry, rdata, ttl, deadline, waiter, token)
+
+        {:error, reason} ->
+          reply_pending_terminal(waiter, token, {:error, reason})
+          {:noreply, state}
+      end
     else
       {:error, reason} ->
         reply_pending_terminal(waiter, token, {:error, reason})
@@ -1685,8 +1714,22 @@ defmodule Zeroconf.Avahi.Server do
     if deadline_expired?(deadline), do: {:error, :timeout}, else: :ok
   end
 
-  defp fetch_updatable_record(state, handle_id, rdata, ttl) do
+  defp fetch_updatable_record(state, handle_id, rdata, ttl, token) do
     case Map.fetch(state.handles, handle_id) do
+      {:ok,
+       %{
+         kind: :entry_group,
+         record_update: %{phase: :rolling_back},
+         waiter: nil,
+         deferred_update: nil
+       } = entry}
+      when token != nil ->
+        if valid_record_update_args?(rdata, ttl) do
+          {:defer, entry}
+        else
+          {:error, :invalid_update}
+        end
+
       {:ok, %{kind: :entry_group, record_update: upd}} when upd != nil ->
         {:error, :not_established}
 
@@ -1699,6 +1742,27 @@ defmodule Zeroconf.Avahi.Server do
       :error ->
         {:error, :not_found}
     end
+  end
+
+  defp valid_record_update_args?(rdata, ttl) do
+    is_binary(rdata) and is_integer(ttl) and ttl >= 1 and ttl <= @max_u32
+  end
+
+  defp defer_record_update(state, entry, rdata, ttl, deadline, waiter, token) do
+    timer_ref = maybe_start_deferred_timer(entry.id, remaining_ms(deadline))
+
+    def_upd = %{
+      rdata: rdata,
+      ttl: ttl,
+      deadline: deadline,
+      waiter: waiter,
+      token: token,
+      timer_ref: timer_ref
+    }
+
+    updated_entry = %{entry | deferred_update: def_upd}
+    next_state = state |> put_entry(updated_entry) |> put_entry_token(token, entry.id)
+    {:noreply, next_state}
   end
 
   defp validate_record_update_machine(_entry, %EntryGroup{phase: :freed}, _rdata, _ttl) do
@@ -1976,16 +2040,20 @@ defmodule Zeroconf.Avahi.Server do
 
     cleared = clear_entry_token(state, entry)
 
-    put_entry(cleared, %{
-      entry
-      | machine: restored_machine,
-        waiter: nil,
-        timer_ref: nil,
-        token: nil,
-        deadline: :infinity,
-        record_update: nil,
-        last_update: nil
-    })
+    restored_state =
+      put_entry(cleared, %{
+        entry
+        | machine: restored_machine,
+          waiter: nil,
+          timer_ref: nil,
+          token: nil,
+          deadline: :infinity,
+          record_update: nil,
+          last_update: nil,
+          deferred_update: nil
+      })
+
+    run_deferred_update(restored_state, entry.id, entry.deferred_update)
   end
 
   defp apply_record_update_signal(
@@ -2003,6 +2071,26 @@ defmodule Zeroconf.Avahi.Server do
   end
 
   defp apply_record_update_signal(state, _entry, _upd, _eg_state, _error), do: state
+
+  defp run_deferred_update(state, _handle_id, nil), do: state
+
+  defp run_deferred_update(state, handle_id, def_upd) do
+    cancel_timer_safe(def_upd.timer_ref)
+    cleared = delete_token_key(state, def_upd.token)
+
+    {:noreply, next_state} =
+      handle_record_update(
+        cleared,
+        handle_id,
+        def_upd.rdata,
+        def_upd.ttl,
+        def_upd.deadline,
+        def_upd.waiter,
+        def_upd.token
+      )
+
+    next_state
+  end
 
   defp begin_record_update_rollback(
          state,
@@ -2320,18 +2408,20 @@ defmodule Zeroconf.Avahi.Server do
   defp fail_unrecoverable_rollback(state, entry, failure_reason, rollback_err) do
     cancel_timer_safe(entry.timer_ref)
     cleared = clear_entry_token(state, entry)
+    cleared_def = fail_deferred_update(cleared, entry.deferred_update, rollback_err)
 
     if entry.waiter != nil do
       reply_pending_terminal(entry.waiter, entry.token, {:error, failure_reason || rollback_err})
     end
 
     freed =
-      free_handle_on_cancel(cleared, %{
+      free_handle_on_cancel(cleared_def, %{
         entry
         | waiter: nil,
           token: nil,
           timer_ref: nil,
-          record_update: nil
+          record_update: nil,
+          deferred_update: nil
       })
 
     if entry.sink != nil do
@@ -2339,6 +2429,20 @@ defmodule Zeroconf.Avahi.Server do
     end
 
     freed
+  end
+
+  defp fail_deferred_update(state, nil, _reason), do: state
+
+  defp fail_deferred_update(state, def_upd, reason) do
+    cancel_timer_safe(def_upd.timer_ref)
+    reply_pending_terminal(def_upd.waiter, def_upd.token, {:error, reason})
+    delete_token_key(state, def_upd.token)
+  end
+
+  defp delete_token_key(state, nil), do: state
+
+  defp delete_token_key(state, token) do
+    %{state | by_token: Map.delete(state.by_token, token)}
   end
 
   defp disconnect_and_reply(state, waiter, token) do
@@ -2827,6 +2931,10 @@ defmodule Zeroconf.Avahi.Server do
         state_no_tok = %{state | by_token: next_by_token}
 
         case Map.fetch(state_no_tok.handles, handle_id) do
+          {:ok, %{deferred_update: %{token: ^token} = def_upd} = entry} ->
+            cancel_timer_safe(def_upd.timer_ref)
+            put_entry(state_no_tok, %{entry | deferred_update: nil})
+
           {:ok, %{record_update: upd} = entry} when upd != nil ->
             cancel_pending_record_update(state_no_tok, %{entry | token: nil}, upd)
 
@@ -2844,13 +2952,32 @@ defmodule Zeroconf.Avahi.Server do
 
   defp cancel_handle_entry(state, entry, notify_waiter?) do
     cancel_timer_safe(entry.timer_ref)
+    cancel_deferred_timer(entry.deferred_update)
     next_state = free_handle_on_cancel(state, entry)
 
     if notify_waiter? do
       reply_pending_terminal(entry.waiter, entry.token, {:error, :cancelled})
+
+      if entry.deferred_update != nil do
+        reply_pending_terminal(
+          entry.deferred_update.waiter,
+          entry.deferred_update.token,
+          {:error, :cancelled}
+        )
+      end
     end
 
     next_state
+  end
+
+  defp cancel_deferred_timer(nil), do: :ok
+  defp cancel_deferred_timer(%{timer_ref: timer_ref}), do: cancel_timer_safe(timer_ref)
+
+  defp notify_deferred_disconnected(nil), do: :ok
+
+  defp notify_deferred_disconnected(def_upd) do
+    cancel_timer_safe(def_upd.timer_ref)
+    reply_pending_terminal(def_upd.waiter, def_upd.token, {:error, :disconnected})
   end
 
   defp timeout_handle_entry(state, entry) do
@@ -2995,6 +3122,7 @@ defmodule Zeroconf.Avahi.Server do
     case Map.fetch(state.handles, handle_id) do
       {:ok, entry} ->
         cancel_timer_safe(entry.timer_ref)
+        notify_deferred_disconnected(entry.deferred_update)
 
         if entry.kind == :entry_group and entry.machine != nil do
           _ = EntryGroup.step(entry.machine, :disconnected)
@@ -3357,6 +3485,7 @@ defmodule Zeroconf.Avahi.Server do
       machine: entry_opts.machine,
       record_update: nil,
       last_update: nil,
+      deferred_update: nil,
       txt_version: 0
     }
 
@@ -3417,7 +3546,13 @@ defmodule Zeroconf.Avahi.Server do
     end
   end
 
-  defp delete_handle(state, %{id: id, path: path, match_ref: match_ref, token: token}) do
+  defp delete_handle(state, %{
+         id: id,
+         path: path,
+         match_ref: match_ref,
+         token: token,
+         deferred_update: deferred_update
+       }) do
     next_by_match =
       if match_ref == nil do
         state.by_match_ref
@@ -3426,11 +3561,9 @@ defmodule Zeroconf.Avahi.Server do
       end
 
     next_by_token =
-      if token == nil do
-        state.by_token
-      else
-        Map.delete(state.by_token, token)
-      end
+      state.by_token
+      |> delete_optional_key(token)
+      |> delete_optional_key(deferred_token(deferred_update))
 
     %{
       state
@@ -3441,6 +3574,12 @@ defmodule Zeroconf.Avahi.Server do
         handle_order: remove_id(state.handle_order, id)
     }
   end
+
+  defp deferred_token(nil), do: nil
+  defp deferred_token(%{token: token}), do: token
+
+  defp delete_optional_key(map, nil), do: map
+  defp delete_optional_key(map, key), do: Map.delete(map, key)
 
   defp remove_id([], _target), do: []
   defp remove_id([head | rest], target) when head === target, do: remove_id(rest, target)
@@ -3466,6 +3605,16 @@ defmodule Zeroconf.Avahi.Server do
   end
 
   defp maybe_start_timer(_handle_id, _other), do: nil
+
+  defp maybe_start_deferred_timer(_handle_id, :infinity), do: nil
+
+  defp maybe_start_deferred_timer(handle_id, ms) when is_integer(ms) and ms >= 0 do
+    tag = make_ref()
+    ref = Process.send_after(self(), {:deferred_update_timeout, handle_id, tag}, ms)
+    {tag, ref}
+  end
+
+  defp maybe_start_deferred_timer(_handle_id, _other), do: nil
 
   defp maybe_start_call_timer(_token, :infinity), do: nil
 
