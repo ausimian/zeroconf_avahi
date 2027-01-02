@@ -240,7 +240,7 @@ defmodule Zeroconf.Avahi.ServerTest do
       :ok = Server.stop(server)
     end
 
-    test "register_alias sets AVAHI_PUBLISH_NO_REVERSE and register_record updates with AVAHI_PUBLISH_UPDATE" do
+    test "register_alias sets AVAHI_PUBLISH_NO_REVERSE and update_record resets, re-adds without UPDATE, and commits" do
       {bus, server} = start_server()
 
       assert {:ok, alias_id, {:alias, %{name: "alias.local"}}} =
@@ -273,18 +273,677 @@ defmodule Zeroconf.Avahi.ServerTest do
                  false
              end)
 
+      unique_flag = Flags.publish_unique()
+
       assert Enum.any?(trace, fn
-               {:call, %{member: "AddRecord", args: [_, _, flags, "alias.local", 1, 16, 60, _]}} ->
+               {:call,
+                %{
+                  member: "AddRecord",
+                  args: [-1, -1, ^unique_flag, "alias.local", 1, 16, 60, [3, ?a, ?=, ?2]]
+                }} ->
+                 true
+
+               _ ->
+                 false
+             end)
+
+      refute Enum.any?(trace, fn
+               {:call, %{member: "AddRecord", args: [_, _, flags | _]}} ->
                  band(flags, Flags.publish_update()) == Flags.publish_update()
 
                _ ->
                  false
              end)
 
+      assert Enum.any?(trace, &match?({:call, %{member: "Reset"}}, &1))
+
       assert :ok = Server.cancel(server, alias_id)
       assert :ok = Server.cancel(server, rec_id)
       assert FakeDBus.active_objects(bus) == %{}
       :ok = Server.stop(server)
+    end
+
+    test "update_record rolls back on sync CollisionError or async StateChanged(:collision) and preserves handle" do
+      {bus, server} = start_server()
+
+      assert {:ok, rec_id, {:record, _}} =
+               Server.register_record(server, %{
+                 name: "u.local",
+                 class: Flags.dns_class_in(),
+                 type: Flags.dns_type_a(),
+                 ttl: 120,
+                 rdata: <<192, 0, 2, 1>>
+               })
+
+      # 1. Synchronous CollisionError on AddRecord triggers rollback to <<192, 0, 2, 1>>, ttl: 120
+      FakeDBus.set_script(bus, "AddRecord", [
+        {:reply, {:error, {:dbus_error, {Messages.collision_error(), "Local name collision"}}}}
+      ])
+
+      assert {:error, :collision} = Server.update_record(server, rec_id, <<192, 0, 2, 2>>, 60)
+
+      # Handle remains active with the original spec restored
+      assert map_size(FakeDBus.active_objects(bus)) == 1
+
+      assert :sys.get_state(server).handles[rec_id].machine.registration ==
+               {:record,
+                %{
+                  interface: -1,
+                  protocol: -1,
+                  flags: Flags.publish_unique(),
+                  name: "u.local",
+                  class: 1,
+                  type: 1,
+                  ttl: 120,
+                  rdata: <<192, 0, 2, 1>>
+                }}
+
+      # 2. Asynchronous StateChanged(:collision) after Commit also rolls back and preserves handle
+      FakeDBus.set_script(bus, "Commit", [
+        {:callback,
+         fn %{path: path}, st ->
+           send_state(st, path, Flags.entry_group_collision(), "network conflict")
+           {{:ok, []}, st}
+         end}
+      ])
+
+      assert {:error, :collision} = Server.update_record(server, rec_id, <<192, 0, 2, 3>>, 90)
+      assert map_size(FakeDBus.active_objects(bus)) == 1
+
+      assert :sys.get_state(server).handles[rec_id].machine.registration
+             |> elem(1)
+             |> Map.get(:rdata) ==
+               <<192, 0, 2, 1>>
+
+      # Subsequent valid update still succeeds on the preserved handle
+      assert :ok = Server.update_record(server, rec_id, <<192, 0, 2, 4>>, 45)
+
+      assert :sys.get_state(server).handles[rec_id].machine.registration
+             |> elem(1)
+             |> Map.get(:rdata) ==
+               <<192, 0, 2, 4>>
+
+      assert :ok = Server.cancel(server, rec_id)
+      assert FakeDBus.active_objects(bus) == %{}
+      :ok = Server.stop(server)
+    end
+
+    test "update_record rollback failure frees EntryGroup and notifies sink" do
+      {bus, server} = start_server(sink: self())
+
+      assert {:ok, rec_id, {:record, _}} =
+               Server.register_record(server, %{
+                 name: "unrec.local",
+                 class: Flags.dns_class_in(),
+                 type: Flags.dns_type_a(),
+                 ttl: 120,
+                 rdata: <<192, 0, 2, 1>>
+               })
+
+      # Both the update AddRecord and the rollback AddRecord fail with CollisionError
+      FakeDBus.set_script(bus, "AddRecord", [
+        {:reply, {:error, {:dbus_error, {Messages.collision_error(), "update conflict"}}}},
+        {:reply, {:error, {:dbus_error, {Messages.collision_error(), "rollback conflict"}}}}
+      ])
+
+      assert {:error, :collision} = Server.update_record(server, rec_id, <<192, 0, 2, 2>>, 60)
+      assert_receive {:avahi_event, ^rec_id, {:error, :collision}}
+      assert FakeDBus.active_objects(bus) == %{}
+      :ok = Server.stop(server)
+    end
+
+    test "ambiguous Reset() timeout recovers old_spec on a fresh EntryGroup, retires on recovery failure, or disconnects on uncertain Free()" do
+      # 1. Reset() timeout recovers old_spec on a brand-new EntryGroup path
+      {bus1, server1} = start_server(sink: self())
+
+      assert {:ok, rec_id1, {:record, _}} =
+               Server.register_record(server1, %{
+                 name: "reset-recover.local",
+                 class: Flags.dns_class_in(),
+                 type: Flags.dns_type_a(),
+                 ttl: 120,
+                 rdata: <<192, 0, 2, 10>>
+               })
+
+      [old_path1] = Map.keys(FakeDBus.active_objects(bus1))
+      FakeDBus.set_script(bus1, "Reset", [{:reply, {:error, :timeout}}])
+
+      assert {:error, :timeout} = Server.update_record(server1, rec_id1, <<192, 0, 2, 11>>, 60)
+
+      # Wait for the fresh rollback EntryGroup's StateChanged(:established) to process
+      wait_until(fn ->
+        match?(%{record_update: nil}, :sys.get_state(server1).handles[rec_id1])
+      end)
+
+      st1 = :sys.get_state(server1)
+      entry1 = st1.handles[rec_id1]
+      assert entry1.path != old_path1
+      assert entry1.record_update == nil
+      assert entry1.machine.path == entry1.path
+      assert entry1.machine.registration |> elem(1) |> Map.get(:rdata) == <<192, 0, 2, 10>>
+      assert Map.keys(FakeDBus.active_objects(bus1)) == [entry1.path]
+
+      assert :ok = Server.cancel(server1, rec_id1)
+      assert FakeDBus.active_objects(bus1) == %{}
+      :ok = Server.stop(server1)
+
+      # 2. Reset() timeout + rollback AddRecord failure retires handle cleanly with terminal error
+      {bus2, server2} = start_server(sink: self())
+
+      assert {:ok, rec_id2, {:record, _}} =
+               Server.register_record(server2, %{
+                 name: "reset-retire.local",
+                 class: Flags.dns_class_in(),
+                 type: Flags.dns_type_a(),
+                 ttl: 120,
+                 rdata: <<192, 0, 2, 20>>
+               })
+
+      FakeDBus.set_script(bus2, "Reset", [{:reply, {:error, :timeout}}])
+
+      FakeDBus.set_script(bus2, "AddRecord", [
+        {:reply, {:error, {:dbus_error, {Messages.collision_error(), "stolen during reset"}}}}
+      ])
+
+      assert {:error, :timeout} = Server.update_record(server2, rec_id2, <<192, 0, 2, 21>>, 60)
+      assert_receive {:avahi_event, ^rec_id2, {:error, :collision}}
+      assert :sys.get_state(server2).handles == %{}
+      assert FakeDBus.active_objects(bus2) == %{}
+      :ok = Server.stop(server2)
+
+      # 3. Reset() timeout + uncertain Free() failure disconnects D-Bus cleanly
+      {bus3, server3} = start_server(sink: self())
+
+      assert {:ok, rec_id3, {:record, _}} =
+               Server.register_record(server3, %{
+                 name: "reset-free-fail.local",
+                 class: Flags.dns_class_in(),
+                 type: Flags.dns_type_a(),
+                 ttl: 120,
+                 rdata: <<192, 0, 2, 30>>
+               })
+
+      FakeDBus.set_script(bus3, "Reset", [{:reply, {:error, :timeout}}])
+      FakeDBus.set_script(bus3, "Free", [{:reply, {:error, :timeout}}])
+
+      assert {:error, :timeout} = Server.update_record(server3, rec_id3, <<192, 0, 2, 31>>, 60)
+      assert_receive {:avahi_disconnected, {:cleanup_failed, {:free, :timeout}}}
+      refute :sys.get_state(server3).connected?
+      :ok = Server.stop(server3)
+    end
+
+    test "stale update timer and late signals on old EntryGroup path do not corrupt fresh-group rollback" do
+      {bus, server} = start_server(bus_opts: [auto_establish?: false], call_timeout: 5_000)
+
+      # Establish initial record
+      reg_task =
+        Task.async(fn ->
+          Server.register_record(server, %{
+            name: "race.local",
+            class: Flags.dns_class_in(),
+            type: Flags.dns_type_a(),
+            ttl: 120,
+            rdata: <<192, 0, 2, 40>>
+          })
+        end)
+
+      wait_until(fn -> map_size(FakeDBus.active_objects(bus)) == 1 end)
+      [old_path] = Map.keys(FakeDBus.active_objects(bus))
+
+      FakeDBus.emit_signal(
+        bus,
+        old_path,
+        Messages.entry_group_interface(),
+        "StateChanged",
+        [Flags.entry_group_established(), ""]
+      )
+
+      assert {:ok, rec_id, {:record, _}} = Task.await(reg_task, 2_000)
+
+      # Start update (stays in :updating while auto_establish?: false)
+      upd_task =
+        Task.async(fn ->
+          Server.update_record(server, rec_id, <<192, 0, 2, 41>>, 60)
+        end)
+
+      wait_until(fn ->
+        match?(%{record_update: %{phase: :updating}}, :sys.get_state(server).handles[rec_id])
+      end)
+
+      {old_timer_tag, _os_ref} = :sys.get_state(server).handles[rec_id].timer_ref
+
+      # Trigger async collision -> frees old_path, allocates new_path in :rolling_back with new timer tag
+      FakeDBus.emit_signal(
+        bus,
+        old_path,
+        Messages.entry_group_interface(),
+        "StateChanged",
+        [Flags.entry_group_collision(), "network conflict"]
+      )
+
+      wait_until(fn ->
+        match?(%{record_update: %{phase: :rolling_back}}, :sys.get_state(server).handles[rec_id])
+      end)
+
+      rb_entry = :sys.get_state(server).handles[rec_id]
+      new_path = rb_entry.path
+      {new_timer_tag, _new_os_ref} = rb_entry.timer_ref
+      assert new_path != old_path
+      assert new_timer_tag != old_timer_tag
+      assert Map.keys(FakeDBus.active_objects(bus)) == [new_path]
+
+      # 1. Inject stale update timer message -> must be ignored (does NOT kill rollback)
+      send(server, {:handle_timeout, rec_id, old_timer_tag})
+
+      # 2. Emit late StateChanged(:established) and StateChanged(:collision) on OLD path -> must be ignored
+      FakeDBus.emit_signal(
+        bus,
+        old_path,
+        Messages.entry_group_interface(),
+        "StateChanged",
+        [Flags.entry_group_established(), ""]
+      )
+
+      FakeDBus.emit_signal(
+        bus,
+        old_path,
+        Messages.entry_group_interface(),
+        "StateChanged",
+        [Flags.entry_group_collision(), "stale conflict"]
+      )
+
+      # Still rolling back on new_path; concurrent updates rejected until rollback establishes
+      assert {:error, :not_established} =
+               Server.update_record(server, rec_id, <<192, 0, 2, 42>>, 60)
+
+      assert match?(
+               %{path: ^new_path, record_update: %{phase: :rolling_back}},
+               :sys.get_state(server).handles[rec_id]
+             )
+
+      assert Map.keys(FakeDBus.active_objects(bus)) == [new_path]
+
+      # 3. Now establish the NEW rollback EntryGroup -> caller gets :collision and old_spec is restored
+      FakeDBus.emit_signal(
+        bus,
+        new_path,
+        Messages.entry_group_interface(),
+        "StateChanged",
+        [Flags.entry_group_established(), ""]
+      )
+
+      assert {:error, :collision} = Task.await(upd_task, 2_000)
+
+      final_entry = :sys.get_state(server).handles[rec_id]
+      assert final_entry.path == new_path
+      assert final_entry.record_update == nil
+      assert final_entry.machine.registration |> elem(1) |> Map.get(:rdata) == <<192, 0, 2, 40>>
+
+      assert :ok = Server.cancel(server, rec_id)
+      assert FakeDBus.active_objects(bus) == %{}
+      :ok = Server.stop(server)
+    end
+
+    test "async start_update_record during background rollback defers until original record restores" do
+      {bus, server} = start_server(bus_opts: [auto_establish?: false], sink: self())
+
+      reg_task =
+        Task.async(fn ->
+          Server.register_record(server, %{
+            name: "defer.local",
+            class: Flags.dns_class_in(),
+            type: Flags.dns_type_a(),
+            ttl: 120,
+            rdata: <<192, 0, 2, 1>>
+          })
+        end)
+
+      wait_until(fn -> map_size(FakeDBus.active_objects(bus)) == 1 end)
+      [path1] = Map.keys(FakeDBus.active_objects(bus))
+
+      FakeDBus.emit_signal(
+        bus,
+        path1,
+        Messages.entry_group_interface(),
+        "StateChanged",
+        [Flags.entry_group_established(), ""]
+      )
+
+      assert {:ok, rec_id, {:record, _}} = Task.await(reg_task, 2_000)
+
+      tok_a = make_ref()
+      :ok = Server.start_update_record(server, tok_a, rec_id, <<192, 0, 2, 2>>, 61, :infinity)
+
+      wait_until(fn ->
+        match?(%{record_update: %{phase: :updating}}, :sys.get_state(server).handles[rec_id])
+      end)
+
+      assert :ok = Server.cancel_pending(server, tok_a)
+
+      wait_until(fn ->
+        match?(
+          %{record_update: %{phase: :rolling_back}, waiter: nil},
+          :sys.get_state(server).handles[rec_id]
+        )
+      end)
+
+      rb_path = :sys.get_state(server).handles[rec_id].path
+      assert rb_path != path1
+
+      tok_b = make_ref()
+      :ok = Server.start_update_record(server, tok_b, rec_id, <<192, 0, 2, 3>>, 62, :infinity)
+
+      wait_until(fn ->
+        match?(%{deferred_update: %{token: ^tok_b}}, :sys.get_state(server).handles[rec_id])
+      end)
+
+      FakeDBus.emit_signal(
+        bus,
+        rb_path,
+        Messages.entry_group_interface(),
+        "StateChanged",
+        [Flags.entry_group_established(), ""]
+      )
+
+      wait_until(fn ->
+        match?(
+          %{
+            deferred_update: nil,
+            record_update: %{
+              phase: :updating,
+              old_spec: %{rdata: <<192, 0, 2, 1>>, ttl: 120},
+              new_spec: %{rdata: <<192, 0, 2, 3>>, ttl: 62}
+            }
+          },
+          :sys.get_state(server).handles[rec_id]
+        )
+      end)
+
+      FakeDBus.emit_signal(
+        bus,
+        rb_path,
+        Messages.entry_group_interface(),
+        "StateChanged",
+        [Flags.entry_group_collision(), "Update B collision"]
+      )
+
+      wait_until(fn ->
+        match?(
+          %{record_update: %{phase: :rolling_back}},
+          :sys.get_state(server).handles[rec_id]
+        )
+      end)
+
+      rb_path_b = :sys.get_state(server).handles[rec_id].path
+      assert rb_path_b != rb_path
+
+      FakeDBus.emit_signal(
+        bus,
+        rb_path_b,
+        Messages.entry_group_interface(),
+        "StateChanged",
+        [Flags.entry_group_established(), ""]
+      )
+
+      assert_receive {:avahi_pending_reply, ^tok_b, {:error, :collision}}, 2_000
+      final_spec = :sys.get_state(server).handles[rec_id].machine.registration |> elem(1)
+      assert final_spec.rdata == <<192, 0, 2, 1>>
+      assert final_spec.ttl == 120
+
+      assert :ok = Server.cancel(server, rec_id)
+      assert FakeDBus.active_objects(bus) == %{}
+      :ok = Server.stop(server)
+    end
+
+    test "cancelling or expiring mid-Reset skips replacement AddRecord and Commit and restores original record" do
+      parent = self()
+
+      # 1. Cancelled via cancel_pending while blocked in Reset()
+      {bus1, server1} = start_server(sink: self(), call_timeout: 5_000)
+
+      assert {:ok, rec_id1, {:record, _}} =
+               Server.register_record(server1, %{
+                 name: "mid-reset-cancel.local",
+                 class: Flags.dns_class_in(),
+                 type: Flags.dns_type_a(),
+                 ttl: 120,
+                 rdata: <<192, 0, 2, 1>>
+               })
+
+      [orig_path1] = Map.keys(FakeDBus.active_objects(bus1))
+
+      FakeDBus.set_script(bus1, "Reset", [
+        {:callback,
+         fn _call, st ->
+           send(parent, {:reset_entered_1, self()})
+
+           receive do
+             :proceed_reset_1 -> :ok
+           end
+
+           {{:ok, []}, st}
+         end}
+      ])
+
+      tok1 = make_ref()
+      :ok = Server.start_update_record(server1, tok1, rec_id1, <<192, 0, 2, 2>>, 61, :infinity)
+      assert_receive {:reset_entered_1, bus_pid1}
+
+      # Enqueue cancel_pending while server1 is blocked in Reset(), then release Reset().
+      :ok = Server.cancel_pending_async(server1, tok1)
+      send(bus_pid1, :proceed_reset_1)
+
+      wait_until(fn ->
+        case :sys.get_state(server1).handles[rec_id1] do
+          %{path: path, record_update: nil, machine: m} when path != orig_path1 ->
+            spec = elem(m.registration, 1)
+            spec.rdata == <<192, 0, 2, 1>> and spec.ttl == 120
+
+          _ ->
+            false
+        end
+      end)
+
+      trace1 = FakeDBus.trace(bus1)
+
+      refute Enum.any?(trace1, fn
+               {:call, %{member: "AddRecord", args: [_, _, _, _, _, _, _, [192, 0, 2, 2]]}} ->
+                 true
+
+               _ ->
+                 false
+             end)
+
+      # Only the initial registration Commit touched orig_path1; no replacement Commit was sent.
+      assert Enum.count(trace1, &match?({:call, %{member: "Commit", path: ^orig_path1}}, &1)) == 1
+      refute_receive {:avahi_pending_reply, ^tok1, _}, 50
+
+      assert :ok = Server.cancel(server1, rec_id1)
+      assert FakeDBus.active_objects(bus1) == %{}
+      :ok = Server.stop(server1)
+
+      # 2. Deadline expires while blocked in Reset()
+      {bus2, server2} = start_server(sink: self(), call_timeout: 5_000)
+
+      assert {:ok, rec_id2, {:record, _}} =
+               Server.register_record(server2, %{
+                 name: "mid-reset-expire.local",
+                 class: Flags.dns_class_in(),
+                 type: Flags.dns_type_a(),
+                 ttl: 120,
+                 rdata: <<192, 0, 2, 1>>
+               })
+
+      [orig_path2] = Map.keys(FakeDBus.active_objects(bus2))
+
+      FakeDBus.set_script(bus2, "Reset", [
+        {:callback,
+         fn _call, st ->
+           send(parent, {:reset_entered_2, self()})
+
+           receive do
+             :proceed_reset_2 -> :ok
+           end
+
+           {{:ok, []}, st}
+         end}
+      ])
+
+      tok2 = make_ref()
+      deadline2 = System.monotonic_time(:millisecond) + 30
+      :ok = Server.start_update_record(server2, tok2, rec_id2, <<192, 0, 2, 2>>, 61, deadline2)
+      assert_receive {:reset_entered_2, bus_pid2}
+
+      Process.sleep(50)
+      send(bus_pid2, :proceed_reset_2)
+
+      assert_receive {:avahi_pending_reply, ^tok2, {:error, :timeout}}, 2_000
+
+      wait_until(fn ->
+        case :sys.get_state(server2).handles[rec_id2] do
+          %{path: path, record_update: nil, machine: m} when path != orig_path2 ->
+            spec = elem(m.registration, 1)
+            spec.rdata == <<192, 0, 2, 1>> and spec.ttl == 120
+
+          _ ->
+            false
+        end
+      end)
+
+      trace2 = FakeDBus.trace(bus2)
+
+      refute Enum.any?(trace2, fn
+               {:call, %{member: "AddRecord", args: [_, _, _, _, _, _, _, [192, 0, 2, 2]]}} ->
+                 true
+
+               _ ->
+                 false
+             end)
+
+      assert Enum.count(trace2, &match?({:call, %{member: "Commit", path: ^orig_path2}}, &1)) == 1
+
+      assert :ok = Server.cancel(server2, rec_id2)
+      assert FakeDBus.active_objects(bus2) == %{}
+      :ok = Server.stop(server2)
+    end
+
+    test "cancelling or expiring mid-AddRecord skips replacement Commit and restores original record" do
+      parent = self()
+
+      # 1. Cancelled via cancel_pending while blocked in AddRecord()
+      {bus1, server1} = start_server(sink: self(), call_timeout: 5_000)
+
+      assert {:ok, rec_id1, {:record, _}} =
+               Server.register_record(server1, %{
+                 name: "mid-add-cancel.local",
+                 class: Flags.dns_class_in(),
+                 type: Flags.dns_type_a(),
+                 ttl: 120,
+                 rdata: <<192, 0, 2, 1>>
+               })
+
+      [orig_path1] = Map.keys(FakeDBus.active_objects(bus1))
+
+      FakeDBus.set_script(bus1, "AddRecord", [
+        {:callback,
+         fn _call, st ->
+           send(parent, {:add_entered_1, self()})
+
+           receive do
+             :proceed_add_1 -> :ok
+           end
+
+           {{:ok, []}, st}
+         end}
+      ])
+
+      tok1 = make_ref()
+      :ok = Server.start_update_record(server1, tok1, rec_id1, <<192, 0, 2, 2>>, 61, :infinity)
+      assert_receive {:add_entered_1, bus_pid1}
+
+      :ok = Server.cancel_pending_async(server1, tok1)
+      send(bus_pid1, :proceed_add_1)
+
+      wait_until(fn ->
+        case :sys.get_state(server1).handles[rec_id1] do
+          %{path: path, record_update: nil, machine: m} when path != orig_path1 ->
+            spec = elem(m.registration, 1)
+            spec.rdata == <<192, 0, 2, 1>> and spec.ttl == 120
+
+          _ ->
+            false
+        end
+      end)
+
+      new_path1 = :sys.get_state(server1).handles[rec_id1].path
+      trace1 = FakeDBus.trace(bus1)
+
+      # Replacement Commit on orig_path1 was NEVER sent; only rollback Commit on new_path1 ran.
+      assert Enum.count(trace1, &match?({:call, %{member: "Commit", path: ^orig_path1}}, &1)) == 1
+      assert Enum.count(trace1, &match?({:call, %{member: "Commit", path: ^new_path1}}, &1)) == 1
+      refute_receive {:avahi_pending_reply, ^tok1, _}, 50
+
+      assert :ok = Server.cancel(server1, rec_id1)
+      assert FakeDBus.active_objects(bus1) == %{}
+      :ok = Server.stop(server1)
+
+      # 2. Deadline expires while blocked in AddRecord()
+      {bus2, server2} = start_server(sink: self(), call_timeout: 5_000)
+
+      assert {:ok, rec_id2, {:record, _}} =
+               Server.register_record(server2, %{
+                 name: "mid-add-expire.local",
+                 class: Flags.dns_class_in(),
+                 type: Flags.dns_type_a(),
+                 ttl: 120,
+                 rdata: <<192, 0, 2, 1>>
+               })
+
+      [orig_path2] = Map.keys(FakeDBus.active_objects(bus2))
+
+      FakeDBus.set_script(bus2, "AddRecord", [
+        {:callback,
+         fn _call, st ->
+           send(parent, {:add_entered_2, self()})
+
+           receive do
+             :proceed_add_2 -> :ok
+           end
+
+           {{:ok, []}, st}
+         end}
+      ])
+
+      tok2 = make_ref()
+      deadline2 = System.monotonic_time(:millisecond) + 30
+      :ok = Server.start_update_record(server2, tok2, rec_id2, <<192, 0, 2, 2>>, 61, deadline2)
+      assert_receive {:add_entered_2, bus_pid2}
+
+      Process.sleep(50)
+      send(bus_pid2, :proceed_add_2)
+
+      assert_receive {:avahi_pending_reply, ^tok2, {:error, :timeout}}, 2_000
+
+      wait_until(fn ->
+        case :sys.get_state(server2).handles[rec_id2] do
+          %{path: path, record_update: nil, machine: m} when path != orig_path2 ->
+            spec = elem(m.registration, 1)
+            spec.rdata == <<192, 0, 2, 1>> and spec.ttl == 120
+
+          _ ->
+            false
+        end
+      end)
+
+      new_path2 = :sys.get_state(server2).handles[rec_id2].path
+      trace2 = FakeDBus.trace(bus2)
+
+      assert Enum.count(trace2, &match?({:call, %{member: "Commit", path: ^orig_path2}}, &1)) == 1
+      assert Enum.count(trace2, &match?({:call, %{member: "Commit", path: ^new_path2}}, &1)) == 1
+
+      assert :ok = Server.cancel(server2, rec_id2)
+      assert FakeDBus.active_objects(bus2) == %{}
+      :ok = Server.stop(server2)
     end
 
     test "stalled commit times out cleanly under default opts and frees EntryGroup" do
