@@ -4229,7 +4229,8 @@ defmodule Zeroconf.AvahiTest do
       :ok = Zeroconf.Avahi.terminate(:normal, bs)
       GenServer.stop(bus)
 
-      # End-to-end finite query_record/4 and resolve_host/3 still finish promptly on :all_for_now.
+      # End-to-end finite query_record/4 and resolve_host/3 consume :all_for_now internally
+      # without terminating enumeration early and collect records/addresses through their timeout.
       {bus2, zc} =
         start_zeroconf(
           bus_opts: [
@@ -4385,8 +4386,7 @@ defmodule Zeroconf.AvahiTest do
           Zeroconf.browse_services(zc, "_http._tcp", timeout: 140) |> Enum.to_list()
         end)
 
-      wait_until(fn -> map_size(FakeDBus.active_objects(bus)) == 1 end)
-      [s_path] = Map.keys(FakeDBus.active_objects(bus))
+      s_path = wait_for_started_object(bus, zc, s_iface)
 
       FakeDBus.emit_signal(bus, s_path, s_iface, "ItemNew", [
         2,
@@ -4444,8 +4444,7 @@ defmodule Zeroconf.AvahiTest do
           Zeroconf.watch_record(zc, "host.local", :txt, timeout: 140) |> Enum.to_list()
         end)
 
-      wait_until(fn -> map_size(FakeDBus.active_objects(bus)) == 1 end)
-      [r_path] = Map.keys(FakeDBus.active_objects(bus))
+      r_path = wait_for_started_object(bus, zc, r_iface)
 
       FakeDBus.emit_signal(bus, r_path, r_iface, "ItemNew", [
         2,
@@ -4601,17 +4600,21 @@ defmodule Zeroconf.AvahiTest do
       avahi_server = :sys.get_state(zc).backend_state.server
       s_iface = Messages.service_browser_interface()
 
-      # 1. Explicit cancel before expiry prevents {ref, :timeout}.
+      # 1. Explicit cancel before expiry cancels the server timer and prevents {ref, :timeout}.
       assert {:ok, cancel_ref} =
                Zeroconf.browse_services(zc, "_http._tcp", into: self(), timeout: 80)
 
+      %{timer_ref: cancel_timer} = Map.fetch!(:sys.get_state(zc).handle_meta, cancel_ref)
+      assert is_reference(cancel_timer)
+      assert Process.read_timer(cancel_timer) != false
+
       assert :ok = Zeroconf.cancel(zc, cancel_ref)
+      assert Process.read_timer(cancel_timer) == false
+      assert :sys.get_state(zc).handle_meta == %{}
       assert_clean_server_state(bus, zc, avahi_server)
       refute_receive {^cancel_ref, :timeout}, 140
 
-      # 2. Owner death before expiry releases browser and cancels timeout cleanly.
-      parent = self()
-
+      # 2. Owner death before expiry releases browser and cancels timeout timer cleanly.
       owner =
         spawn(fn ->
           receive do
@@ -4621,19 +4624,25 @@ defmodule Zeroconf.AvahiTest do
 
       mon = Process.monitor(owner)
 
-      assert {:ok, _dead_ref} =
+      assert {:ok, dead_ref} =
                Zeroconf.browse_services(zc, "_http._tcp", into: owner, timeout: 80)
+
+      %{timer_ref: dead_timer} = Map.fetch!(:sys.get_state(zc).handle_meta, dead_ref)
+      assert is_reference(dead_timer)
+      assert Process.read_timer(dead_timer) != false
 
       assert map_size(FakeDBus.active_objects(bus)) == 1
       send(owner, :die)
       assert_receive {:DOWN, ^mon, :process, ^owner, :normal}, 500
       wait_until(fn -> FakeDBus.active_objects(bus) == %{} end)
       assert_clean_server_state(bus, zc, avahi_server)
+      assert Process.read_timer(dead_timer) == false
+      assert :sys.get_state(zc).handle_meta == %{}
       # Wait past original timeout to confirm no stale timer error or leak.
       Process.sleep(110)
       assert_clean_server_state(bus, zc, avahi_server)
 
-      # 3. Early halt on a bounded stream frees browser immediately and leaves no stray :timeout.
+      # 3. Early halt on a bounded stream terminates relay, frees browser, and leaves no stray :timeout.
       FakeDBus.set_script(bus, {:on_start, s_iface}, [
         {:signals,
          [
@@ -4642,40 +4651,65 @@ defmodule Zeroconf.AvahiTest do
          ]}
       ])
 
-      assert [{:service_added, %Instance{name: "Quick"}}] =
-               Zeroconf.browse_services(zc, "_http._tcp", timeout: 80) |> Enum.take(1)
+      caller = self()
 
+      assert [{:service_added, %Instance{name: "Quick"}}] =
+               Zeroconf.browse_services(zc, "_http._tcp", timeout: 80)
+               |> Stream.each(fn _event ->
+                 [{_ref, %{owner: relay}}] = Map.to_list(:sys.get_state(zc).registry.refs)
+                 send(caller, {:halt_relay, relay, Process.monitor(relay)})
+               end)
+               |> Enum.take(1)
+
+      assert_receive {:halt_relay, halt_relay, halt_relay_mon}
+      assert_receive {:DOWN, ^halt_relay_mon, :process, ^halt_relay, _reason}, 500
       assert_clean_server_state(bus, zc, avahi_server)
+      assert :sys.get_state(zc).handle_meta == %{}
       refute_any_ref_event(130)
 
-      # 4. Terminal Avahi Failure before expiry delivers error once and suppresses :timeout.
+      # 4. Terminal Avahi Failure before expiry cancels timer, delivers error once, and suppresses :timeout.
       assert {:ok, err_ref} =
                Zeroconf.browse_services(zc, "_http._tcp", into: self(), timeout: 80)
+
+      %{timer_ref: err_timer} = Map.fetch!(:sys.get_state(zc).handle_meta, err_ref)
+      assert is_reference(err_timer)
+      assert Process.read_timer(err_timer) != false
 
       [err_path] = Map.keys(FakeDBus.active_objects(bus))
       FakeDBus.emit_signal(bus, err_path, s_iface, "Failure", ["browse failed"])
 
       assert_receive {^err_ref, {:error, %Error{reason: :daemon_error, detail: "browse failed"}}}
+      assert Process.read_timer(err_timer) == false
+      assert :sys.get_state(zc).handle_meta == %{}
       assert {:error, :not_found} = Zeroconf.cancel(zc, err_ref)
       assert_clean_server_state(bus, zc, avahi_server)
       refute_receive {^err_ref, :timeout}, 130
 
-      # 5. Terminal Avahi Failure on a bounded stream raises immediately and leaves no stray :timeout.
-      FakeDBus.set_script(bus, {:on_start, s_iface}, [
-        {:signals, [{"Failure", ["stream browse failed"]}]}
-      ])
+      # 5. Terminal Avahi Failure on a bounded stream raises immediately, terminates
+      #    the relay, and leaves no stray :timeout.
+      fail_task =
+        Task.async(fn ->
+          try do
+            Zeroconf.browse_services(zc, "_http._tcp", timeout: 200) |> Enum.to_list()
+            :unexpected_ok
+          rescue
+            e in Error -> {:raised, e}
+          end
+        end)
 
-      err =
-        assert_raise Error, fn ->
-          Zeroconf.browse_services(zc, "_http._tcp", timeout: 80) |> Enum.to_list()
-        end
+      fail_path = wait_for_started_object(bus, zc, s_iface)
+      [{_ref, %{owner: fail_relay}}] = Map.to_list(:sys.get_state(zc).registry.refs)
+      fail_relay_mon = Process.monitor(fail_relay)
 
-      assert err.reason == :daemon_error
-      assert err.detail == "stream browse failed"
+      FakeDBus.emit_signal(bus, fail_path, s_iface, "Failure", ["stream browse failed"])
+
+      assert {:raised, %Error{reason: :daemon_error, detail: "stream browse failed"}} =
+               Task.await(fail_task, 1_000)
+
+      assert_receive {:DOWN, ^fail_relay_mon, :process, ^fail_relay, _reason}, 500
       assert_clean_server_state(bus, zc, avahi_server)
-      refute_any_ref_event(130)
-      send(parent, :done_check)
-      assert_received :done_check
+      assert :sys.get_state(zc).handle_meta == %{}
+      refute_any_ref_event(220)
     end
 
     test "independent refs with different timeouts expire independently without disturbing each other" do
@@ -4808,6 +4842,7 @@ defmodule Zeroconf.AvahiTest do
     server_state = :sys.get_state(avahi_server)
 
     assert zc_state.registry.refs == %{}
+    assert zc_state.handle_meta == %{}
     assert zc_state.pending == %{}
     assert zc_state.backend_state.active_handles == %{}
     assert zc_state.backend_state.host_children == %{}
@@ -4833,6 +4868,19 @@ defmodule Zeroconf.AvahiTest do
       |> Enum.count(&(&1 != nil))
 
     assert map_size(FakeDBus.active_matches(bus)) == expected_matches
+  end
+
+  defp wait_for_started_object(bus, zc, interface) do
+    wait_until(fn ->
+      started? =
+        Enum.any?(FakeDBus.active_objects(bus), fn {_path, obj} ->
+          obj.interface == interface and obj.started?
+        end)
+
+      started? and map_size(:sys.get_state(zc).registry.refs) == 1
+    end)
+
+    path_for(FakeDBus.active_objects(bus), interface)
   end
 
   defp path_for(objects, interface) do
