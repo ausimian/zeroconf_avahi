@@ -682,6 +682,73 @@ defmodule Zeroconf.Avahi.IntegrationTest do
       assert :ok = Zeroconf.cancel(zc, watch_ref)
       assert_clean_live_handles(zc, avahi_server)
     end
+
+    test "browse_services coalesces dual-stack IPv4 and IPv6 events to one add and one remove per interface" do
+      zc = start_zeroconf(backend: Zeroconf.Avahi)
+      avahi_server = :sys.get_state(zc).backend_state.server
+      token = unique_token()
+      svc_name = "zc-coalesce-#{token}"
+      svc_type = unique_service_type(token)
+
+      assert {:ok, reg_ref, %Service{name: ^svc_name, type: ^svc_type}} =
+               Zeroconf.register_service(zc,
+                 name: svc_name,
+                 type: svc_type,
+                 port: 4339
+               )
+
+      assert {:ok, browse_ref} = Zeroconf.browse_services(zc, svc_type, domain: "local")
+
+      # Collect all :service_added events for this service through :all_for_now and a
+      # brief settle window so any uncoalesced dual-stack duplicate would be observed.
+      added =
+        collect_service_events_until_all_for_now(browse_ref, :service_added, svc_name, svc_type)
+
+      assert added != []
+
+      added_by_if = Enum.frequencies_by(added, & &1.interface_index)
+
+      assert Enum.all?(added_by_if, fn {_if_idx, count} -> count == 1 end),
+             "expected exactly one :service_added per interface_index, got: #{inspect(added)}"
+
+      if System.get_env("ZEROCONF_AVAHI_EXPECT_DUAL_STACK") in ["1", "true", "yes"] do
+        tracked = :sys.get_state(zc).backend_state.tracked_items
+
+        dual_stack_seen? =
+          Enum.any?(tracked, fn {_handle_id, items} ->
+            Enum.any?(items, fn
+              {%Instance{name: ^svc_name, type: ^svc_type}, protocols} ->
+                MapSet.member?(protocols, Flags.proto_inet()) and
+                  MapSet.member?(protocols, Flags.proto_inet6())
+
+              _other ->
+                false
+            end)
+          end)
+
+        assert dual_stack_seen?,
+               "expected avahi-daemon to emit both IPv4 and IPv6 ItemNew signals for " <>
+                 "#{svc_name} (#{svc_type}), tracked_items=#{inspect(tracked)}"
+      end
+
+      expected_interfaces = MapSet.new(added, & &1.interface_index)
+
+      # Cancel the service registration and verify exactly one :service_removed per interface.
+      assert :ok = Zeroconf.cancel(zc, reg_ref)
+
+      removed =
+        collect_service_removals(browse_ref, svc_name, svc_type, expected_interfaces)
+
+      removed_by_if = Enum.frequencies_by(removed, & &1.interface_index)
+
+      assert Enum.all?(removed_by_if, fn {_if_idx, count} -> count == 1 end),
+             "expected exactly one :service_removed per interface_index, got: #{inspect(removed)}"
+
+      assert MapSet.new(removed, & &1.interface_index) == expected_interfaces
+
+      assert :ok = Zeroconf.cancel(zc, browse_ref)
+      assert_clean_live_handles(zc, avahi_server)
+    end
   end
 
   # ---------------------------------------------------------------------------
@@ -763,6 +830,7 @@ defmodule Zeroconf.Avahi.IntegrationTest do
     assert zc_state.registry.refs == %{}
     assert zc_state.backend_state.active_handles == %{}
     assert zc_state.backend_state.host_children == %{}
+    assert zc_state.backend_state.tracked_items == %{}
     assert zc_state.backend_state.pending == %{}
     assert zc_state.backend_state.pending_child_tokens == %{}
     assert zc_state.backend_state.pending_host_handles == %{}
@@ -961,6 +1029,133 @@ defmodule Zeroconf.Avahi.IntegrationTest do
   defp wait_for_all_for_now(ref) do
     deadline = System.monotonic_time(:millisecond) + @receive_timeout
     do_wait_for_all_for_now(ref, deadline)
+  end
+
+  defp collect_service_events_until_all_for_now(ref, tag, expected_name, expected_type) do
+    deadline = System.monotonic_time(:millisecond) + @receive_timeout
+
+    found =
+      do_collect_service_until_all_for_now(
+        ref,
+        tag,
+        expected_name,
+        expected_type,
+        [],
+        false,
+        deadline
+      )
+
+    drain_matching_service_events(ref, tag, expected_name, expected_type, found, 250)
+  end
+
+  defp do_collect_service_until_all_for_now(_ref, _tag, _name, _type, acc, true, _deadline)
+       when acc != [] do
+    Enum.reverse(acc)
+  end
+
+  defp do_collect_service_until_all_for_now(ref, tag, name, type, acc, all_for_now?, deadline) do
+    remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+
+    receive do
+      {:zeroconf, ^ref, {^tag, %Instance{name: ^name, type: ^type} = instance}} ->
+        do_collect_service_until_all_for_now(
+          ref,
+          tag,
+          name,
+          type,
+          [instance | acc],
+          all_for_now?,
+          deadline
+        )
+
+      {:zeroconf, ^ref, :all_for_now} ->
+        do_collect_service_until_all_for_now(ref, tag, name, type, acc, true, deadline)
+
+      {:zeroconf, ^ref, {:error, %Error{} = err}} ->
+        flunk("browse_services failed: #{inspect(err)}")
+
+      {:zeroconf, ^ref, _other} ->
+        do_collect_service_until_all_for_now(ref, tag, name, type, acc, all_for_now?, deadline)
+    after
+      remaining ->
+        flunk(
+          "timed out waiting for #{inspect(tag)} for #{name} (#{type}) and :all_for_now " <>
+            "(found=#{inspect(length(acc))}, all_for_now=#{inspect(all_for_now?)})"
+        )
+    end
+  end
+
+  defp collect_service_removals(ref, expected_name, expected_type, expected_interfaces) do
+    deadline = System.monotonic_time(:millisecond) + @receive_timeout
+
+    removed =
+      do_collect_service_removals(
+        ref,
+        expected_name,
+        expected_type,
+        expected_interfaces,
+        [],
+        deadline
+      )
+
+    drain_matching_service_events(
+      ref,
+      :service_removed,
+      expected_name,
+      expected_type,
+      removed,
+      250
+    )
+  end
+
+  defp do_collect_service_removals(ref, name, type, expected_interfaces, acc, deadline) do
+    seen_interfaces = MapSet.new(acc, & &1.interface_index)
+
+    if MapSet.subset?(expected_interfaces, seen_interfaces) do
+      Enum.reverse(acc)
+    else
+      remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+
+      receive do
+        {:zeroconf, ^ref, {:service_removed, %Instance{name: ^name, type: ^type} = instance}} ->
+          do_collect_service_removals(
+            ref,
+            name,
+            type,
+            expected_interfaces,
+            [instance | acc],
+            deadline
+          )
+
+        {:zeroconf, ^ref, {:error, %Error{} = err}} ->
+          flunk("browse_services failed during removal: #{inspect(err)}")
+
+        {:zeroconf, ^ref, _other} ->
+          do_collect_service_removals(ref, name, type, expected_interfaces, acc, deadline)
+      after
+        remaining ->
+          flunk(
+            "timed out waiting for :service_removed on interfaces #{inspect(expected_interfaces)} " <>
+              "(got #{inspect(seen_interfaces)})"
+          )
+      end
+    end
+  end
+
+  defp drain_matching_service_events(ref, tag, name, type, acc, settle_ms) do
+    receive do
+      {:zeroconf, ^ref, {^tag, %Instance{name: ^name, type: ^type} = instance}} ->
+        drain_matching_service_events(ref, tag, name, type, acc ++ [instance], settle_ms)
+
+      {:zeroconf, ^ref, {:error, %Error{} = err}} ->
+        flunk("browse_services failed during settle window: #{inspect(err)}")
+
+      {:zeroconf, ^ref, _other} ->
+        drain_matching_service_events(ref, tag, name, type, acc, settle_ms)
+    after
+      settle_ms ->
+        acc
+    end
   end
 
   defp do_wait_for_all_for_now(ref, deadline) do
