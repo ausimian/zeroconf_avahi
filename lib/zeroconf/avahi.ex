@@ -96,6 +96,49 @@ defmodule Zeroconf.Avahi do
       protocols to at least one.
     * `*_removed` is emitted only when the last contributing protocol for that
       item is removed.
+
+  ## Discovery Delivery Modes
+
+  Public continuous discovery functions (`Zeroconf.browse_services/3`,
+  `Zeroconf.browse_service_types/2`, `Zeroconf.browse_domains/2`, and
+  `Zeroconf.watch_record/4`) default to lazy event-payload streams and opt into
+  immediate `{ref, event}` message subscriptions with `into: pid`. Both modes
+  accept `timeout: :infinity` (default) or a finite millisecond budget
+  (`0..0xFFFF_FFFF`):
+
+      # Bounded lazy stream (opens the Avahi browser on enumeration, ends normally
+      # after 3 seconds without a sentinel, and frees the browser)
+      Zeroconf.browse_services(zc, "_http._tcp", timeout: 3_000)
+      |> Enum.to_list()
+
+      # Bounded message subscription owned by the `:into` recipient (releases the
+      # browser and delivers `{^ref, :timeout}` once on expiry)
+      {:ok, ref} = Zeroconf.browse_services(zc, "_http._tcp", into: self(), timeout: 3_000)
+
+      receive do
+        {^ref, :timeout} -> :done
+      end
+
+  Internal daemon batch markers (`:all_for_now` and `:done`) are not emitted on
+  public continuous discovery handles; Avahi's `AllForNow` signal is ignored on
+  service, service-type, and domain browsers without closing or interrupting
+  them, and is preserved internally only on `RecordBrowser` and `watch_host/3`
+  for finite `Zeroconf.query_record/4` and `Zeroconf.resolve_host/3` queries.
+
+  On public discovery functions, `:into` designates the recipient and monitored
+  owner (`:owner` is rejected). Publishing functions
+  (`Zeroconf.register_service/2`, `Zeroconf.register_alias/4`, and
+  `Zeroconf.register_record/3`) retain `:owner` for registration ownership.
+
+  ## Subtype Browsing (`browse_services/3`)
+
+  Pass the base service type (for example `"_http._tcp"`) together with the
+  portable `:subtype` option (for example `subtype: "_admin"`). `Zeroconf.Avahi`
+  validates both via `Zeroconf.Options`, encodes the Avahi D-Bus
+  `ServiceBrowserPrepare` type argument as `"\#{subtype}._sub.\#{base_type}"`
+  (trimming any trailing `"."` on `base_type`), and normalises every emitted
+  `%Zeroconf.Instance{}` on `ItemNew` / `ItemRemove` back to the base service
+  `type` so instances pass directly to `Zeroconf.resolve_service/3`.
   """
 
   @behaviour Zeroconf.Backend
@@ -147,7 +190,7 @@ defmodule Zeroconf.Avahi do
           | :record_browser
 
   @type handle_kind ::
-          :service
+          {:service, Service.t(), non_neg_integer()}
           | :record
           | watcher_kind()
           | {:host_watch, host_watch_group()}
@@ -312,13 +355,29 @@ defmodule Zeroconf.Avahi do
   end
 
   defp do_update_service_txt(state, handle_id, txt, deadline) do
-    gen_timeout = remaining_ms(deadline)
+    gen_timeout = remaining_ms_with_grace(deadline, @pending_timeout_grace)
 
     case safe_call(fn ->
-           Server.update_service_txt(state.server, handle_id, txt, gen_timeout, deadline)
+           Server.update_service_txt_versioned(
+             state.server,
+             handle_id,
+             txt,
+             gen_timeout,
+             deadline
+           )
          end) do
-      :ok -> {:ok, state}
+      {:ok, ver} -> {:ok, update_service_handle_txt(state, handle_id, txt, ver)}
       {:error, reason} -> {:error, to_error(reason), state}
+    end
+  end
+
+  defp update_service_handle_txt(state, handle_id, txt, ver) do
+    case Map.fetch(state.active_handles, handle_id) do
+      {:ok, {:service, %Service{} = service, current_ver}} when ver > current_ver ->
+        put_handle(state, handle_id, {:service, %{service | txt: txt}, ver})
+
+      _other ->
+        state
     end
   end
 
@@ -423,15 +482,23 @@ defmodule Zeroconf.Avahi do
 
   @impl Zeroconf.Backend
   def browse_services(type, opts, %__MODULE__{} = state) do
-    params = %{
-      interface: Flags.interface_from_index(Keyword.get(opts, :interface_index, 0)),
-      protocol: Flags.proto_unspec(),
-      type: type,
-      domain: Keyword.get(opts, :domain, ""),
-      flags: 0
-    }
+    with :ok <- Options.validate_keyword_list(opts),
+         :ok <- Options.validate_browse_service_type(type),
+         {:ok, subtype} <- fetch_browse_subtype(opts),
+         :ok <- validate_browse_subtype_pair(type, subtype) do
+      params = %{
+        interface: Flags.interface_from_index(Keyword.get(opts, :interface_index, 0)),
+        protocol: Flags.proto_unspec(),
+        type: encode_browse_service_type(type, subtype),
+        domain: Keyword.get(opts, :domain, ""),
+        flags: 0
+      }
 
-    start_watcher(state, :service_browser, params, opts)
+      start_watcher(state, :service_browser, params, opts)
+    else
+      {:error, %Error{} = err} ->
+        {:error, err, state}
+    end
   end
 
   @impl Zeroconf.Backend
@@ -659,19 +726,10 @@ defmodule Zeroconf.Avahi do
          {:register_service, domain},
          {:ok, handle_id, {:service, est}}
        ) do
-    service = %Service{
-      name: est.name,
-      type: est.type,
-      domain: normalize_domain(est.domain, domain),
-      subtypes: est.subtypes,
-      host: empty_to_nil(est.host),
-      port: est.port,
-      txt: est.txt,
-      interface_index: Flags.index_from_interface(est.interface)
-    }
+    service = build_registered_service(est, domain)
 
     {:ok, [{:pending_reply, token, {:service_registered, handle_id, service}}],
-     put_handle(state, handle_id, :service)}
+     put_handle(state, handle_id, {:service, service, 0})}
   end
 
   defp translate_pending_reply(state, token, :register_record, {:ok, handle_id, {:record, _est}}) do
@@ -1096,6 +1154,35 @@ defmodule Zeroconf.Avahi do
     {:ok, [{:terminal_event, handle_id, {:error, err}}], delete_handle(state, handle_id)}
   end
 
+  defp translate_handle_event(
+         state,
+         handle_id,
+         {:service, %Service{} = service, current_ver},
+         {:service_renamed, est, ver}
+       ) do
+    {next_txt, next_ver} =
+      if ver >= current_ver do
+        {est.txt, ver}
+      else
+        {service.txt, current_ver}
+      end
+
+    updated = %{
+      service
+      | name: est.name,
+        type: est.type,
+        domain: normalize_domain(est.domain, service.domain),
+        subtypes: est.subtypes,
+        host: empty_to_nil(est.host),
+        port: est.port,
+        txt: next_txt,
+        interface_index: Flags.index_from_interface(est.interface)
+    }
+
+    {:ok, [{:event, handle_id, {:service_renamed, updated}}],
+     put_handle(state, handle_id, {:service, updated, next_ver})}
+  end
+
   defp translate_handle_event(state, handle_id, :service_browser, {:item_new, item}) do
     instance = build_instance(item)
     track_item_new(state, handle_id, instance, item.protocol, {:service_added, instance})
@@ -1171,7 +1258,7 @@ defmodule Zeroconf.Avahi do
     end
   end
 
-  defp translate_handle_event(state, handle_id, _kind, :all_for_now) do
+  defp translate_handle_event(state, handle_id, :record_browser, :all_for_now) do
     {:ok, [{:event, handle_id, :all_for_now}], state}
   end
 
@@ -1286,6 +1373,13 @@ defmodule Zeroconf.Avahi do
   defp remaining_ms(:infinity), do: :infinity
   defp remaining_ms(deadline) when is_integer(deadline), do: max(deadline - now_ms(), 0)
 
+  defp remaining_ms_with_grace(:infinity, _grace), do: :infinity
+
+  defp remaining_ms_with_grace(deadline, grace)
+       when is_integer(deadline) and is_integer(grace) and grace >= 0 do
+    remaining_ms(deadline) + grace
+  end
+
   defp track_item_new(state, handle_id, key, protocol, event) do
     handle_items = Map.get(state.tracked_items, handle_id, %{})
 
@@ -1364,13 +1458,68 @@ defmodule Zeroconf.Avahi do
     |> Enum.map(&{:terminal_event, &1, {:error, err}})
   end
 
+  defp build_registered_service(est, fallback_domain) do
+    %Service{
+      name: est.name,
+      type: est.type,
+      domain: normalize_domain(est.domain, fallback_domain),
+      subtypes: est.subtypes,
+      host: empty_to_nil(est.host),
+      port: est.port,
+      txt: est.txt,
+      interface_index: Flags.index_from_interface(est.interface)
+    }
+  end
+
   defp build_instance(item) do
     %Instance{
       name: item.name,
-      type: item.type,
+      type: normalize_browse_instance_type(item.type),
       domain: item.domain,
       interface_index: Flags.index_from_interface(item.interface)
     }
+  end
+
+  defp fetch_browse_subtype(opts) do
+    case Keyword.get_values(opts, :subtype) do
+      [] ->
+        {:ok, nil}
+
+      [subtype] ->
+        with :ok <- Options.validate_subtype(subtype) do
+          {:ok, subtype}
+        end
+
+      [_first, _second | _rest] ->
+        {:error, Error.new(:invalid_option, {:duplicate_option, :subtype})}
+    end
+  end
+
+  defp validate_browse_subtype_pair(_type, nil), do: :ok
+
+  defp validate_browse_subtype_pair(type, subtype) do
+    Options.validate_browse_service_subtype_pair(type, subtype: subtype)
+  end
+
+  defp encode_browse_service_type(type, nil), do: type
+
+  defp encode_browse_service_type(type, subtype) do
+    base_type = String.trim_trailing(type, ".")
+    "#{subtype}._sub.#{base_type}"
+  end
+
+  defp normalize_browse_instance_type(type) when is_binary(type) do
+    stripped =
+      case String.split(type, ".", parts: 3) do
+        [label1, sub_label, base_type]
+        when byte_size(label1) > 0 and byte_size(base_type) > 0 ->
+          if String.downcase(sub_label) == "_sub", do: base_type, else: type
+
+        _other ->
+          type
+      end
+
+    String.trim_trailing(stripped, ".")
   end
 
   defp build_record(item) do

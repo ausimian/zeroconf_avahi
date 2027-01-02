@@ -631,6 +631,267 @@ defmodule Zeroconf.Avahi.ServerTest do
       assert FakeDBus.active_objects(bus) == %{}
       :ok = Server.stop(server)
     end
+
+    test "post-establishment collision with auto_rename: true renames, preserves TXT, supports subsequent TXT updates and repeated renames" do
+      {bus, server} = start_server(sink: self())
+
+      # Initial collision with auto_rename: true completes registration without emitting :service_renamed
+      FakeDBus.set_script(bus, "AddService", [
+        {:reply, {:error, {:dbus_error, {Messages.collision_error(), "initial collision"}}}}
+      ])
+
+      assert {:ok, id, {:service, %{name: "My App #2", txt: [{"version", "1"}, "tls"]}}} =
+               Server.register_service(server, @service_spec, auto_rename: true)
+
+      refute_receive {:avahi_event, ^id, {:service_renamed, _, _}}, 50
+
+      [path] = Map.keys(FakeDBus.active_objects(bus))
+
+      # Successful TXT update updates the stored snapshot
+      assert :ok = Server.update_service_txt(server, id, [{"version", "2"}])
+
+      # Failed TXT update must NOT contaminate stored TXT
+      FakeDBus.set_script(bus, "UpdateServiceTxt", [
+        {:reply, {:error, {:dbus_error, {"org.freedesktop.Avahi.Failure", "txt error"}}}}
+      ])
+
+      assert {:error, {:dbus_error, {"org.freedesktop.Avahi.Failure", "txt error"}}} =
+               Server.update_service_txt(server, id, [{"version", "contaminated"}])
+
+      # First late collision -> Reset -> GetAlternativeServiceName -> AddService + Subtype + Commit -> Established
+      FakeDBus.emit_signal(
+        bus,
+        path,
+        Messages.entry_group_interface(),
+        "StateChanged",
+        [Flags.entry_group_collision(), "late conflict 1"]
+      )
+
+      assert_receive {:avahi_event, ^id,
+                      {:service_renamed,
+                       %{
+                         name: "My App #3",
+                         type: "_http._tcp",
+                         port: 4000,
+                         txt: [{"version", "2"}],
+                         subtypes: ["_admin"]
+                       }, 1}}
+
+      # Handle remains active and UpdateServiceTxt uses the new name "My App #3"
+      assert :ok = Server.update_service_txt(server, id, [{"version", "3"}, "ready"])
+
+      trace = FakeDBus.trace(bus)
+
+      assert Enum.any?(trace, fn
+               {:call,
+                %{
+                  member: "UpdateServiceTxt",
+                  args: [_, _, _, "My App #3", "_http._tcp", "local", [~c"version=3", ~c"ready"]]
+                }} ->
+                 true
+
+               _ ->
+                 false
+             end)
+
+      # Second late collision -> renames again with latest TXT
+      FakeDBus.emit_signal(
+        bus,
+        path,
+        Messages.entry_group_interface(),
+        "StateChanged",
+        [Flags.entry_group_collision(), "late conflict 2"]
+      )
+
+      assert_receive {:avahi_event, ^id,
+                      {:service_renamed,
+                       %{
+                         name: "My App #4",
+                         txt: [{"version", "3"}, "ready"],
+                         subtypes: ["_admin"]
+                       }, 2}}
+
+      assert :ok = Server.cancel(server, id)
+      assert {:error, :not_found} = Server.cancel(server, id)
+      assert FakeDBus.active_objects(bus) == %{}
+      :ok = Server.stop(server)
+    end
+
+    test "post-establishment collision with auto_rename: false frees handle and emits :collision" do
+      {bus, server} = start_server(sink: self())
+
+      assert {:ok, id, {:service, %{name: "My App"}}} =
+               Server.register_service(server, @service_spec, auto_rename: false)
+
+      [path] = Map.keys(FakeDBus.active_objects(bus))
+
+      FakeDBus.emit_signal(
+        bus,
+        path,
+        Messages.entry_group_interface(),
+        "StateChanged",
+        [Flags.entry_group_collision(), "late conflict"]
+      )
+
+      assert_receive {:avahi_event, ^id, {:error, :collision}}
+      assert FakeDBus.active_objects(bus) == %{}
+      assert {:error, :not_found} = Server.cancel(server, id)
+      :ok = Server.stop(server)
+    end
+
+    test "post-establishment collision with auto_rename: true retires handle when recovery fails" do
+      # 1. GetAlternativeServiceName error
+      {bus1, server1} = start_server(sink: self())
+
+      assert {:ok, id1, {:service, %{name: "My App"}}} =
+               Server.register_service(server1, @service_spec, auto_rename: true)
+
+      [path1] = Map.keys(FakeDBus.active_objects(bus1))
+
+      FakeDBus.set_script(bus1, "GetAlternativeServiceName", [
+        {:reply, {:error, {:dbus_error, {"org.freedesktop.Avahi.Failure", "alt name failed"}}}}
+      ])
+
+      FakeDBus.emit_signal(
+        bus1,
+        path1,
+        Messages.entry_group_interface(),
+        "StateChanged",
+        [Flags.entry_group_collision(), "late conflict"]
+      )
+
+      assert_receive {:avahi_event, ^id1,
+                      {:error, {"org.freedesktop.Avahi.Failure", "alt name failed"}}}
+
+      assert FakeDBus.active_objects(bus1) == %{}
+      assert {:error, :not_found} = Server.cancel(server1, id1)
+      :ok = Server.stop(server1)
+
+      # 2. Max retries exceeded during late recovery
+      {bus2, server2} =
+        start_server(sink: self(), bus_opts: [auto_establish?: false], max_retries: 1)
+
+      FakeDBus.set_script(bus2, "Commit", [
+        {:callback,
+         fn %{path: path}, st ->
+           send_state(st, path, Flags.entry_group_established(), "")
+           {{:ok, []}, st}
+         end},
+        {:callback,
+         fn %{path: path}, st ->
+           send_state(st, path, Flags.entry_group_collision(), "still colliding")
+           {{:ok, []}, st}
+         end}
+      ])
+
+      assert {:ok, id2, {:service, %{name: "My App"}}} =
+               Server.register_service(server2, @service_spec, auto_rename: true)
+
+      [path2] = Map.keys(FakeDBus.active_objects(bus2))
+
+      FakeDBus.emit_signal(
+        bus2,
+        path2,
+        Messages.entry_group_interface(),
+        "StateChanged",
+        [Flags.entry_group_collision(), "late conflict"]
+      )
+
+      assert_receive {:avahi_event, ^id2, {:error, :collision}}
+      assert FakeDBus.active_objects(bus2) == %{}
+      assert {:error, :not_found} = Server.cancel(server2, id2)
+      :ok = Server.stop(server2)
+
+      # 3. EntryGroup :failure during late re-establishment
+      {bus3, server3} = start_server(sink: self(), bus_opts: [auto_establish?: false])
+
+      FakeDBus.set_script(bus3, "Commit", [
+        {:callback,
+         fn %{path: path}, st ->
+           send_state(st, path, Flags.entry_group_established(), "")
+           {{:ok, []}, st}
+         end},
+        {:callback,
+         fn %{path: path}, st ->
+           send_state(st, path, Flags.entry_group_failure(), "re-establish failed")
+           {{:ok, []}, st}
+         end}
+      ])
+
+      assert {:ok, id3, {:service, %{name: "My App"}}} =
+               Server.register_service(server3, @service_spec, auto_rename: true)
+
+      [path3] = Map.keys(FakeDBus.active_objects(bus3))
+
+      FakeDBus.emit_signal(
+        bus3,
+        path3,
+        Messages.entry_group_interface(),
+        "StateChanged",
+        [Flags.entry_group_collision(), "late conflict"]
+      )
+
+      assert_receive {:avahi_event, ^id3, {:error, {:avahi_failure, "re-establish failed"}}}
+      assert FakeDBus.active_objects(bus3) == %{}
+      assert {:error, :not_found} = Server.cancel(server3, id3)
+      :ok = Server.stop(server3)
+    end
+
+    test "update_service_txt whose deadline expires mid-call returns :timeout and preserves machine TXT" do
+      parent = self()
+      {bus, server} = start_server(sink: self())
+
+      assert {:ok, id, {:service, %{name: "My App", txt: [{"version", "1"}, "tls"]}}} =
+               Server.register_service(server, @service_spec, auto_rename: true)
+
+      [path] = Map.keys(FakeDBus.active_objects(bus))
+
+      FakeDBus.set_script(bus, "UpdateServiceTxt", [
+        {:callback,
+         fn _call, st ->
+           send(parent, {:update_txt_entered, self()})
+
+           receive do
+             :finish_update_txt -> {{:ok, []}, st}
+           end
+         end}
+      ])
+
+      deadline = System.monotonic_time(:millisecond) + 30
+
+      t_upd =
+        Task.async(fn ->
+          Server.update_service_txt(server, id, [{"version", "stale"}], 1_000, deadline)
+        end)
+
+      assert_receive {:update_txt_entered, bus_pid}
+      wait_until(fn -> System.monotonic_time(:millisecond) >= deadline end)
+      send(bus_pid, :finish_update_txt)
+
+      assert {:error, :timeout} = Task.await(t_upd, 1_000)
+
+      assert %{
+               handles: %{
+                 ^id => %{machine: %{registration: {:service, %{txt: [{"version", "1"}, "tls"]}}}}
+               }
+             } =
+               :sys.get_state(server)
+
+      # Subsequent late collision re-adds and reports the original TXT, not the timed-out TXT.
+      FakeDBus.emit_signal(
+        bus,
+        path,
+        Messages.entry_group_interface(),
+        "StateChanged",
+        [Flags.entry_group_collision(), "late conflict"]
+      )
+
+      assert_receive {:avahi_event, ^id,
+                      {:service_renamed, %{name: "My App #2", txt: [{"version", "1"}, "tls"]}, 0}}
+
+      assert :ok = Server.cancel(server, id)
+      :ok = Server.stop(server)
+    end
   end
 
   describe "option and parameter validation" do

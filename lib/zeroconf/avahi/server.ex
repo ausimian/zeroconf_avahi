@@ -76,7 +76,8 @@ defmodule Zeroconf.Avahi.Server do
           deadline: deadline(),
           machine: EntryGroup.t() | nil,
           record_update: record_update_state() | nil,
-          last_update: last_update()
+          last_update: last_update(),
+          txt_version: non_neg_integer()
         }
 
   @type pending_call_entry :: %{
@@ -202,6 +203,30 @@ defmodule Zeroconf.Avahi.Server do
       ) do
     effective_deadline = resolve_sync_deadline(deadline, call_timeout)
     sync_call(server, {:update_service_txt, handle_id, txt, effective_deadline}, call_timeout)
+  end
+
+  @doc false
+  @spec update_service_txt_versioned(
+          GenServer.server(),
+          handle_id(),
+          [Messages.txt_input()],
+          timeout(),
+          deadline()
+        ) :: {:ok, non_neg_integer()} | {:error, term()}
+  def update_service_txt_versioned(
+        server,
+        handle_id,
+        txt,
+        call_timeout \\ @default_call_timeout,
+        deadline \\ :infinity
+      ) do
+    effective_deadline = resolve_sync_deadline(deadline, call_timeout)
+
+    sync_call(
+      server,
+      {:update_service_txt_versioned, handle_id, txt, effective_deadline},
+      call_timeout
+    )
   end
 
   @doc "Registers a `.local` host alias in its own `EntryGroup` and waits until established."
@@ -543,11 +568,15 @@ defmodule Zeroconf.Avahi.Server do
   end
 
   def handle_call({:update_service_txt, handle_id, txt}, _from, state) do
-    handle_entry_group_update(state, handle_id, {:update_txt, txt}, :infinity)
+    handle_entry_group_update(state, handle_id, {:update_txt, txt}, :infinity, false)
   end
 
   def handle_call({:update_service_txt, handle_id, txt, deadline}, _from, state) do
-    handle_entry_group_update(state, handle_id, {:update_txt, txt}, deadline)
+    handle_entry_group_update(state, handle_id, {:update_txt, txt}, deadline, false)
+  end
+
+  def handle_call({:update_service_txt_versioned, handle_id, txt, deadline}, _from, state) do
+    handle_entry_group_update(state, handle_id, {:update_txt, txt}, deadline, true)
   end
 
   def handle_call({:update_record, handle_id, rdata, ttl}, from, state) do
@@ -1552,13 +1581,13 @@ defmodule Zeroconf.Avahi.Server do
     end
   end
 
-  defp handle_entry_group_update(state, handle_id, event, deadline) do
+  defp handle_entry_group_update(state, handle_id, event, deadline, return_version?) do
     case validate_deadline(deadline, :deadline) do
       :ok ->
         if deadline_expired?(deadline) do
           {:reply, {:error, :timeout}, state}
         else
-          do_handle_entry_group_update(state, handle_id, event, deadline)
+          do_handle_entry_group_update(state, handle_id, event, deadline, return_version?)
         end
 
       {:error, reason} ->
@@ -1566,12 +1595,20 @@ defmodule Zeroconf.Avahi.Server do
     end
   end
 
-  defp do_handle_entry_group_update(state, handle_id, event, deadline) do
+  defp do_handle_entry_group_update(state, handle_id, event, deadline, return_version?) do
     case Map.fetch(state.handles, handle_id) do
       {:ok, %{kind: :entry_group, machine: machine} = entry} ->
         case EntryGroup.step(machine, event) do
           {next_machine, [{:dbus_call, call}]} ->
-            execute_in_place_update(state, entry, next_machine, call, deadline)
+            execute_in_place_update(
+              state,
+              entry,
+              event,
+              next_machine,
+              call,
+              deadline,
+              return_version?
+            )
 
           {_unchanged, [{:reply, {:error, reason}}]} ->
             {:reply, {:error, reason}, state}
@@ -1588,13 +1625,12 @@ defmodule Zeroconf.Avahi.Server do
     end
   end
 
-  defp execute_in_place_update(state, entry, next_machine, call, deadline) do
+  defp execute_in_place_update(state, entry, event, next_machine, call, deadline, return_version?) do
     call_timeout = bounded_call_timeout(state.call_timeout, deadline)
 
     case state.dbus.call(state.conn, call, call_timeout) do
       {:ok, _reply} ->
-        updated = %{entry | machine: next_machine}
-        {:reply, :ok, put_entry(state, updated)}
+        commit_in_place_update(state, entry, event, next_machine, deadline, return_version?)
 
       {:error, :disconnected} ->
         {:reply, {:error, :disconnected}, disconnect_state(state, :disconnected, false)}
@@ -1603,6 +1639,23 @@ defmodule Zeroconf.Avahi.Server do
         {:reply, {:error, reason}, state}
     end
   end
+
+  defp commit_in_place_update(state, entry, event, next_machine, deadline, return_version?) do
+    if deadline_expired?(deadline) do
+      {:reply, {:error, :timeout}, state}
+    else
+      next_ver = next_txt_version(entry.txt_version, event)
+      updated = %{entry | machine: next_machine, txt_version: next_ver}
+      reply = update_reply(return_version?, next_ver)
+      {:reply, reply, put_entry(state, updated)}
+    end
+  end
+
+  defp update_reply(true, ver), do: {:ok, ver}
+  defp update_reply(false, _ver), do: :ok
+
+  defp next_txt_version(ver, {:update_txt, _txt}), do: ver + 1
+  defp next_txt_version(ver, _event), do: ver
 
   defp handle_record_update(state, handle_id, rdata, ttl, deadline, waiter, token) do
     case consume_pending_cancel(token) do
@@ -2502,7 +2555,7 @@ defmodule Zeroconf.Avahi.Server do
         end
 
       {:ok, entry} ->
-        promote_established(state, entry, handle_id, registration)
+        notify_reestablished(state, entry, handle_id, registration)
 
       :error ->
         state
@@ -2516,6 +2569,19 @@ defmodule Zeroconf.Avahi.Server do
 
     put_entry(cleared, %{entry | waiter: nil, timer_ref: nil, token: nil, deadline: :infinity})
   end
+
+  defp notify_reestablished(
+         state,
+         %{sink: sink, txt_version: txt_version},
+         handle_id,
+         {:service, spec}
+       )
+       when sink != nil do
+    Kernel.send(sink, {:avahi_event, handle_id, {:service_renamed, spec, txt_version}})
+    state
+  end
+
+  defp notify_reestablished(state, _entry, _handle_id, _registration), do: state
 
   defp notify_error(state, handle_id, reason) do
     case Map.fetch(state.handles, handle_id) do
@@ -3290,7 +3356,8 @@ defmodule Zeroconf.Avahi.Server do
       deadline: entry_opts.wait_deadline,
       machine: entry_opts.machine,
       record_update: nil,
-      last_update: nil
+      last_update: nil,
+      txt_version: 0
     }
 
     next_by_token =
