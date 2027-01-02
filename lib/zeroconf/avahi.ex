@@ -640,7 +640,7 @@ defmodule Zeroconf.Avahi do
 
   defp translate_handle_event(state, handle_id, _kind, {:error, reason}) do
     err = to_error(reason)
-    {:ok, [{:event, handle_id, {:error, err}}], delete_handle(state, handle_id)}
+    {:ok, [{:terminal_event, handle_id, {:error, err}}], delete_handle(state, handle_id)}
   end
 
   defp translate_handle_event(state, handle_id, :service_browser, {:item_new, item}) do
@@ -790,7 +790,7 @@ defmodule Zeroconf.Avahi do
     active_handles
     |> Map.keys()
     |> Enum.sort()
-    |> Enum.map(&{:event, &1, {:error, err}})
+    |> Enum.map(&{:terminal_event, &1, {:error, err}})
   end
 
   defp build_record(item) do
