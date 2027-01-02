@@ -260,9 +260,10 @@ defmodule Zeroconf.AvahiTest do
       # Stream is lazy: HostNameResolver not started yet
       assert FakeDBus.active_objects(bus) == %{}
 
-      # Enum.take(1) returns the first IP tuple and cancels the HostNameResolver immediately
+      # Enum.take(1) returns the first IP tuple and cancels the HostNameResolver asynchronously
       assert [{192, 168, 1, 50}] = Enum.take(svc.addresses, 1)
-      assert FakeDBus.active_objects(bus) == %{}
+      avahi_server = :sys.get_state(zc).backend_state.server
+      assert_clean_server_state(bus, zc, avahi_server)
     end
 
     test "resolve_service restores TXT entry order from reversed Avahi Found payloads" do
@@ -329,13 +330,15 @@ defmodule Zeroconf.AvahiTest do
           ]
         )
 
+      avahi_server = :sys.get_state(zc).backend_state.server
+
       ips = Zeroconf.resolve_host(zc, "web.local", timeout: 30) |> Enum.to_list()
       assert ips == [{192, 168, 1, 50}, {0xFE80, 0, 0, 0, 0, 0, 0, 1}]
-      assert FakeDBus.active_objects(bus) == %{}
+      assert_clean_server_state(bus, zc, avahi_server)
 
       # Timeout with no results yields empty list
       assert [] = Zeroconf.resolve_host(zc, "missing.local", timeout: 20) |> Enum.to_list()
-      assert FakeDBus.active_objects(bus) == %{}
+      assert_clean_server_state(bus, zc, avahi_server)
     end
 
     test "resolve_address applies multicast flag policy with AVAHI_PROTO_UNSPEC and reconfirm_record returns :unsupported" do
@@ -1555,6 +1558,70 @@ defmodule Zeroconf.AvahiTest do
       assert :ok = Zeroconf.cancel(zc2, rec_ref)
       assert FakeDBus.active_objects(bus2) == %{}
     end
+
+    test "C9+A8: resolve_host and query_record with short timeout under suspended Avahi.Server or Zeroconf.Server leak nothing on resume" do
+      # 1. Suspended Zeroconf.Avahi.Server with default 5_000ms call_timeout and 10ms stream timeout
+      #    (relies on C9 core propagating opts[:deadline] to Avahi and Avahi.Server).
+      {bus1, zc1} = start_zeroconf()
+      avahi_server1 = :sys.get_state(zc1).backend_state.server
+
+      :sys.suspend(avahi_server1)
+
+      try do
+        t0 = System.monotonic_time(:millisecond)
+
+        assert [] =
+                 Zeroconf.resolve_host(zc1, "suspended-avahi.local", timeout: 10)
+                 |> Enum.to_list()
+
+        assert [] =
+                 Zeroconf.query_record(zc1, "suspended-avahi.local", :txt, timeout: 10)
+                 |> Enum.to_list()
+
+        assert System.monotonic_time(:millisecond) - t0 < 500
+        Process.sleep(30)
+      after
+        :sys.resume(avahi_server1)
+      end
+
+      assert_clean_server_state(bus1, zc1, avahi_server1)
+
+      trace1 = FakeDBus.trace(bus1)
+      refute Enum.any?(trace1, &match?({:call, %{member: "HostNameResolverPrepare"}}, &1))
+      refute Enum.any?(trace1, &match?({:call, %{member: "RecordBrowserPrepare"}}, &1))
+      refute Enum.any?(trace1, &match?({:call, %{member: "Start"}}, &1))
+      refute_receive _, 50
+
+      # 2. Suspended Zeroconf.Server with 10ms stream timeout.
+      {bus2, zc2} = start_zeroconf()
+      avahi_server2 = :sys.get_state(zc2).backend_state.server
+
+      :sys.suspend(zc2)
+
+      try do
+        t1 = System.monotonic_time(:millisecond)
+
+        assert [] =
+                 Zeroconf.resolve_host(zc2, "suspended-core.local", timeout: 10) |> Enum.to_list()
+
+        assert [] =
+                 Zeroconf.query_record(zc2, "suspended-core.local", :txt, timeout: 10)
+                 |> Enum.to_list()
+
+        assert System.monotonic_time(:millisecond) - t1 < 500
+        Process.sleep(30)
+      after
+        :sys.resume(zc2)
+      end
+
+      assert_clean_server_state(bus2, zc2, avahi_server2)
+
+      trace2 = FakeDBus.trace(bus2)
+      refute Enum.any?(trace2, &match?({:call, %{member: "HostNameResolverPrepare"}}, &1))
+      refute Enum.any?(trace2, &match?({:call, %{member: "RecordBrowserPrepare"}}, &1))
+      refute Enum.any?(trace2, &match?({:call, %{member: "Start"}}, &1))
+      refute_receive _, 50
+    end
   end
 
   defp assert_clean_server_state(bus, zc, avahi_server) do
@@ -1577,8 +1644,17 @@ defmodule Zeroconf.AvahiTest do
     assert server_state.by_match_ref == %{}
 
     assert FakeDBus.active_objects(bus) == %{}
-    # Only the 2 daemon watches (Server2.StateChanged + NameOwnerChanged) remain.
-    assert map_size(FakeDBus.active_matches(bus)) == 2
+
+    # Only connection-scoped watches (daemon watches + optional ServiceResolver match) remain.
+    expected_matches =
+      [
+        server_state.server_state_match,
+        server_state.name_owner_match,
+        server_state.service_resolver_match
+      ]
+      |> Enum.count(&(&1 != nil))
+
+    assert map_size(FakeDBus.active_matches(bus)) == expected_matches
   end
 
   defp path_for(objects, interface) do
