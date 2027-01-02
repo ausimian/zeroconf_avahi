@@ -326,20 +326,13 @@ defmodule Zeroconf.Avahi do
   end
 
   defp do_update_service_txt(state, handle_id, txt, deadline) do
-    gen_timeout = remaining_ms(deadline)
+    gen_timeout = remaining_ms_with_grace(deadline, @pending_timeout_grace)
 
     case safe_call(fn ->
            Server.update_service_txt(state.server, handle_id, txt, gen_timeout, deadline)
          end) do
-      :ok ->
-        if deadline_expired?(deadline) do
-          {:error, to_error(:timeout), state}
-        else
-          {:ok, update_service_handle_txt(state, handle_id, txt)}
-        end
-
-      {:error, reason} ->
-        {:error, to_error(reason), state}
+      :ok -> {:ok, update_service_handle_txt(state, handle_id, txt)}
+      {:error, reason} -> {:error, to_error(reason), state}
     end
   end
 
@@ -1312,6 +1305,13 @@ defmodule Zeroconf.Avahi do
 
   defp remaining_ms(:infinity), do: :infinity
   defp remaining_ms(deadline) when is_integer(deadline), do: max(deadline - now_ms(), 0)
+
+  defp remaining_ms_with_grace(:infinity, _grace), do: :infinity
+
+  defp remaining_ms_with_grace(deadline, grace)
+       when is_integer(deadline) and is_integer(grace) and grace >= 0 do
+    remaining_ms(deadline) + grace
+  end
 
   defp track_item_new(state, handle_id, key, protocol, event) do
     handle_items = Map.get(state.tracked_items, handle_id, %{})

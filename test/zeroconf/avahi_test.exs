@@ -1103,6 +1103,92 @@ defmodule Zeroconf.AvahiTest do
       assert :ok = Zeroconf.cancel(zc, ref)
       assert_clean_server_state(bus, zc, avahi_server)
     end
+
+    test "update_service_txt/3 committed by Avahi.Server before deadline stays :ok and consistent even if zc resumes after deadline" do
+      parent = self()
+      call_timeout = 80
+      {bus, zc} = start_zeroconf(backend_opts: [call_timeout: call_timeout])
+      avahi_server = :sys.get_state(zc).backend_state.server
+
+      assert {:ok, ref, %Service{name: "R", txt: [{"v", "1"}], subtypes: ["_admin"]}} =
+               Zeroconf.register_service(zc,
+                 name: "R",
+                 type: "_http._tcp",
+                 port: 4000,
+                 txt: [{"v", "1"}],
+                 subtypes: ["_admin"],
+                 auto_rename: true
+               )
+
+      eg_path = path_for(FakeDBus.active_objects(bus), Messages.entry_group_interface())
+      [{handle_id, {:service, _}}] = Map.to_list(:sys.get_state(zc).backend_state.active_handles)
+
+      FakeDBus.set_script(bus, "UpdateServiceTxt", [
+        {:callback,
+         fn _call, st ->
+           send(parent, {:update_txt_entered, self()})
+
+           receive do
+             :finish_update_txt -> {{:ok, []}, st}
+           end
+         end}
+      ])
+
+      t_start = System.monotonic_time(:millisecond)
+      t_upd = Task.async(fn -> Zeroconf.update_service_txt(zc, ref, [{"v", "2"}]) end)
+      assert_receive {:update_txt_entered, bus_pid}
+
+      # Suspend zc while it is blocked waiting for Server.update_service_txt's reply,
+      # let Avahi.Server commit v=2 well before deadline, wait until after call_timeout
+      # has elapsed, then resume zc to process the already-queued :ok reply.
+      :erlang.suspend_process(zc)
+
+      try do
+        send(bus_pid, :finish_update_txt)
+
+        assert %{
+                 handles: %{
+                   ^handle_id => %{machine: %{registration: {:service, %{txt: [{"v", "2"}]}}}}
+                 }
+               } = :sys.get_state(avahi_server)
+
+        elapsed = System.monotonic_time(:millisecond) - t_start
+        remaining_past_deadline = max(call_timeout + 10 - elapsed, 1)
+        Process.sleep(remaining_past_deadline)
+      after
+        :erlang.resume_process(zc)
+      end
+
+      assert :ok = Task.await(t_upd, 1_000)
+
+      assert %{^handle_id => {:service, %Service{name: "R", txt: [{"v", "2"}]}}} =
+               :sys.get_state(zc).backend_state.active_handles
+
+      # Subsequent late collision recovery AddService and :service_renamed both report v=2.
+      FakeDBus.emit_signal(
+        bus,
+        eg_path,
+        Messages.entry_group_interface(),
+        "StateChanged",
+        [Flags.entry_group_collision(), "late conflict"]
+      )
+
+      assert_receive {^ref,
+                      {:service_renamed,
+                       %Service{name: "R #2", txt: [{"v", "2"}], subtypes: ["_admin"]}}}
+
+      assert Enum.any?(FakeDBus.trace(bus), fn
+               {:call,
+                %{member: "AddService", args: [_, _, _, "R #2", "_http._tcp", _, _, _, [~c"v=2"]]}} ->
+                 true
+
+               _ ->
+                 false
+             end)
+
+      assert :ok = Zeroconf.cancel(zc, ref)
+      assert_clean_server_state(bus, zc, avahi_server)
+    end
   end
 
   describe "non-blocking pending requests (C8)" do
