@@ -1081,21 +1081,26 @@ defmodule Zeroconf.Avahi.IntegrationTest do
                  into: self()
                )
 
-      admin_inst = wait_for_service_added(sub_ref, admin_name, base_type)
-      assert %Instance{name: ^admin_name, type: ^base_type, domain: "local"} = admin_inst
+      # Collect EVERY event from subscription start through the settle window so
+      # any sibling delivered before or after admin_name would fail the test.
+      into_events = collect_all_service_events_until(sub_ref, admin_name, base_type, 500)
 
-      # Drain settle window to confirm unsubtyped and _other siblings are excluded.
-      extra_events = drain_all_service_events(sub_ref, 500, [])
+      into_added =
+        for {:service_added, %Instance{} = inst} <- into_events do
+          assert inst.type == base_type
+          assert inst.domain == "local"
+          inst
+        end
 
-      for {:service_added, %Instance{} = inst} <- extra_events do
-        assert inst.name == admin_name
-        assert inst.type == base_type
-      end
+      assert into_added != []
+      assert Enum.all?(into_added, &(&1.name == admin_name))
 
-      refute Enum.any?(extra_events, fn
+      refute Enum.any?(into_events, fn
                {_tag, %Instance{name: name}} -> name in [plain_name, other_name]
                _other -> false
              end)
+
+      [admin_inst | _] = into_added
 
       assert {:ok, %Service{name: ^admin_name, type: ^base_type, port: 4344} = resolved_into} =
                Zeroconf.resolve_service(zc, admin_inst, timeout: @resolve_timeout)
@@ -1518,6 +1523,42 @@ defmodule Zeroconf.Avahi.IntegrationTest do
     after
       settle_ms ->
         acc
+    end
+  end
+
+  defp collect_all_service_events_until(ref, expected_name, expected_type, settle_ms) do
+    deadline = System.monotonic_time(:millisecond) + @receive_timeout
+    acc = do_collect_all_until_service_added(ref, expected_name, expected_type, [], deadline)
+    drain_all_service_events(ref, settle_ms, acc)
+  end
+
+  defp do_collect_all_until_service_added(ref, expected_name, expected_type, acc, deadline) do
+    remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+
+    receive do
+      {^ref, {:service_added, %Instance{name: ^expected_name, type: ^expected_type}} = event} ->
+        [event | acc]
+
+      {^ref, marker} when marker in [:all_for_now, :done] ->
+        flunk("unexpected public batch marker on browse_services: #{inspect(marker)}")
+
+      {^ref, {:error, %Error{} = err}} ->
+        flunk("browse_services failed: #{inspect(err)}")
+
+      {^ref, event} ->
+        do_collect_all_until_service_added(
+          ref,
+          expected_name,
+          expected_type,
+          [event | acc],
+          deadline
+        )
+    after
+      remaining ->
+        flunk(
+          "timed out waiting for service #{expected_name} (#{expected_type}); " <>
+            "collected=#{inspect(Enum.reverse(acc))}"
+        )
     end
   end
 
