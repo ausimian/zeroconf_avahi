@@ -318,7 +318,8 @@ defmodule Zeroconf.Avahi.Contract.FakeFixture do
   end
 
   @impl Zeroconf.Contract.Fixture
-  def disconnect(%{bus: bus}, reason) do
+  def disconnect(%{bus: bus, scripts: scripts}, reason) do
+    clear_host_watch_siblings(scripts)
     FakeDBus.disconnect(bus, reason)
   end
 
@@ -330,6 +331,7 @@ defmodule Zeroconf.Avahi.Contract.FakeFixture do
     FakeDBus.set_script(bus, "AddService", {:callback, &handle_add_service(scripts, &1, &2)})
     FakeDBus.set_script(bus, "AddRecord", {:callback, &handle_add_record(scripts, &1, &2)})
     FakeDBus.set_script(bus, "Commit", {:callback, &handle_commit(scripts, &1, &2)})
+    FakeDBus.set_script(bus, "Free", {:callback, &handle_free(scripts, &1, &2)})
 
     FakeDBus.set_script(
       bus,
@@ -419,6 +421,11 @@ defmodule Zeroconf.Avahi.Contract.FakeFixture do
     %{handles: handles} = :sys.get_state(avahi_server)
     entry = Enum.find(Map.values(handles), &(&1.path == path))
     entry.token
+  end
+
+  defp handle_free(scripts, %{path: path}, state) do
+    retire_host_watch_path(scripts, path)
+    {{:ok, []}, %{state | objects: Map.delete(state.objects, path)}}
   end
 
   defp handle_start(bus, scripts, dispatcher, %{path: path, interface: interface}, state) do
@@ -552,38 +559,42 @@ defmodule Zeroconf.Avahi.Contract.FakeFixture do
     norm_domain = normalize_domain(domain)
     req_if = Flags.index_from_interface(iface)
 
-    case pop_service_script(
-           scripts,
-           :stall_service_resolver,
-           name,
-           norm_type,
-           norm_domain,
-           req_if
-         ) do
-      {:ok, {notify_pid, inst}} ->
+    case pop_best_service_script(scripts, name, norm_type, norm_domain, req_if) do
+      {:stall, {notify_pid, inst}} ->
         send(notify_pid, {:stalled_lookup, {:avahi_stall, path, inst}})
 
+      {:signals, signals} ->
+        put_script(scripts, {:on_start_path, path}, signals)
+
       :default ->
-        case pop_service_script(scripts, :resolve_service, name, norm_type, norm_domain, req_if) do
-          {:ok, signals} -> put_script(scripts, {:on_start_path, path}, signals)
-          :default -> :ok
-        end
+        :ok
     end
 
     {{:ok, [path]}, updated}
   end
 
-  defp pop_service_script(scripts, tag, name, norm_type, norm_domain, req_if) do
-    case pop_script(scripts, {tag, name, norm_type, norm_domain, req_if}) do
-      {:ok, value} ->
-        {:ok, value}
+  defp pop_best_service_script(scripts, name, norm_type, norm_domain, req_if) do
+    candidates =
+      if req_if == 0 do
+        [
+          {:stall, {:stall_service_resolver, name, norm_type, norm_domain, 0}},
+          {:signals, {:resolve_service, name, norm_type, norm_domain, 0}}
+        ]
+      else
+        [
+          {:stall, {:stall_service_resolver, name, norm_type, norm_domain, req_if}},
+          {:signals, {:resolve_service, name, norm_type, norm_domain, req_if}},
+          {:stall, {:stall_service_resolver, name, norm_type, norm_domain, 0}},
+          {:signals, {:resolve_service, name, norm_type, norm_domain, 0}}
+        ]
+      end
 
-      :default when req_if != 0 ->
-        pop_script(scripts, {tag, name, norm_type, norm_domain, 0})
-
-      :default ->
-        :default
-    end
+    Enum.find_value(candidates, :default, fn {kind, key} ->
+      case pop_script(scripts, key) do
+        {:ok, value} -> {kind, value}
+        :default -> nil
+      end
+    end)
   end
 
   defp handle_record_browser_prepare(
@@ -769,10 +780,22 @@ defmodule Zeroconf.Avahi.Contract.FakeFixture do
   defp deliver_record_browser_signals(bus, avahi_server, scripts, path, norm_name, rr_type) do
     with {:ok, handle_id, zc} <- fetch_started_record_browser(avahi_server, path),
          {:ok, signals} <-
-           pop_record_browser_signals(zc, scripts, handle_id, norm_name, rr_type) do
+           pop_record_browser_signals(
+             zc,
+             avahi_server,
+             scripts,
+             path,
+             handle_id,
+             norm_name,
+             rr_type
+           ) do
       Enum.each(signals, fn {member, body} ->
         FakeDBus.emit_signal(bus, path, Messages.record_browser_interface(), member, body)
       end)
+
+      unless path_active_on_server?(avahi_server, path) do
+        retire_host_watch_path(scripts, path)
+      end
     end
   catch
     :exit, _reason -> :ok
@@ -787,7 +810,13 @@ defmodule Zeroconf.Avahi.Contract.FakeFixture do
     end
   end
 
-  defp pop_record_browser_signals(zc, scripts, handle_id, norm_name, rr_type) do
+  defp path_active_on_server?(avahi_server, path) do
+    Process.alive?(avahi_server) and Map.has_key?(:sys.get_state(avahi_server).by_path, path)
+  catch
+    :exit, _reason -> false
+  end
+
+  defp pop_record_browser_signals(zc, avahi_server, scripts, path, handle_id, norm_name, rr_type) do
     %{backend_state: bs} = :sys.get_state(zc)
 
     case classify_record_browser_handle(bs, handle_id) do
@@ -798,17 +827,16 @@ defmodule Zeroconf.Avahi.Contract.FakeFixture do
         end
 
       {:host_watch, sibling_ids, family_count} ->
-        signals =
-          pop_host_browser_signals(
-            scripts,
-            norm_name,
-            rr_type,
-            handle_id,
-            sibling_ids,
-            family_count
-          )
+        ctx = %{
+          avahi_server: avahi_server,
+          path: path,
+          norm_name: norm_name,
+          handle_id: handle_id,
+          sibling_ids: sibling_ids,
+          family_count: family_count
+        }
 
-        {:ok, signals}
+        {:ok, pop_host_browser_signals(scripts, rr_type, ctx)}
 
       :unknown ->
         :ignore
@@ -836,14 +864,14 @@ defmodule Zeroconf.Avahi.Contract.FakeFixture do
     end
   end
 
-  defp pop_host_browser_signals(scripts, norm_name, rr_type, handle_id, sibling_ids, family_count) do
+  defp pop_host_browser_signals(scripts, rr_type, ctx) do
     bucket = host_bucket_for_rr_type(rr_type)
 
     if bucket == nil do
       []
     else
       Agent.get_and_update(scripts, fn map ->
-        take_host_bucket(map, norm_name, bucket, handle_id, sibling_ids, family_count)
+        take_host_bucket(map, bucket, ctx)
       end)
     end
   end
@@ -856,19 +884,23 @@ defmodule Zeroconf.Avahi.Contract.FakeFixture do
     end
   end
 
-  defp take_host_bucket(map, norm_name, bucket, handle_id, sibling_ids, family_count) do
-    case pop_sibling_host_bucket(map, norm_name, bucket, sibling_ids) do
+  defp take_host_bucket(map, bucket, ctx) do
+    case pop_sibling_host_bucket(map, bucket, ctx) do
       {:ok, signals, next_map} ->
         {signals, next_map}
 
       :none ->
-        pop_fresh_host_bucket(map, norm_name, bucket, handle_id, family_count)
+        pop_fresh_host_bucket(map, bucket, ctx)
     end
   end
 
-  defp pop_sibling_host_bucket(map, norm_name, bucket, sibling_ids) do
+  defp pop_sibling_host_bucket(map, bucket, %{
+         avahi_server: avahi_server,
+         norm_name: norm_name,
+         sibling_ids: sibling_ids
+       }) do
     Enum.find_value(sibling_ids, :none, fn sibling_id ->
-      key = {:host_watch_sibling, norm_name, bucket, sibling_id}
+      key = {:host_watch_sibling, avahi_server, norm_name, bucket, sibling_id}
 
       case Map.pop(map, key) do
         {nil, _map} -> nil
@@ -877,7 +909,13 @@ defmodule Zeroconf.Avahi.Contract.FakeFixture do
     end)
   end
 
-  defp pop_fresh_host_bucket(map, norm_name, bucket, handle_id, family_count) do
+  defp pop_fresh_host_bucket(map, bucket, %{
+         avahi_server: avahi_server,
+         path: path,
+         norm_name: norm_name,
+         handle_id: handle_id,
+         family_count: family_count
+       }) do
     case Map.pop(map, {:resolve_host, norm_name}) do
       {nil, _map} ->
         {[], map}
@@ -889,17 +927,42 @@ defmodule Zeroconf.Avahi.Contract.FakeFixture do
 
         final_map =
           if family_count > 1 and other_signals != [] do
-            Map.put(
-              next_map,
-              {:host_watch_sibling, norm_name, other_bucket, handle_id},
+            next_map
+            |> Map.put(
+              {:host_watch_sibling, avahi_server, norm_name, other_bucket, handle_id},
               other_signals
             )
+            |> Map.put({:host_watch_path, path}, {avahi_server, norm_name, handle_id})
           else
             next_map
           end
 
         {signals, final_map}
     end
+  end
+
+  defp retire_host_watch_path(scripts, path) do
+    Agent.update(scripts, fn map ->
+      map = Map.delete(map, {:on_start_path, path})
+
+      case Map.pop(map, {:host_watch_path, path}) do
+        {nil, next_map} ->
+          next_map
+
+        {{avahi_server, norm_name, handle_id}, next_map} ->
+          next_map
+          |> Map.delete({:host_watch_sibling, avahi_server, norm_name, :a, handle_id})
+          |> Map.delete({:host_watch_sibling, avahi_server, norm_name, :aaaa, handle_id})
+      end
+    end)
+  end
+
+  defp clear_host_watch_siblings(scripts) do
+    Agent.update(scripts, fn map ->
+      Map.reject(map, fn {key, _val} ->
+        match?({:host_watch_sibling, _, _, _, _}, key) or match?({:host_watch_path, _}, key)
+      end)
+    end)
   end
 
   defp encode_host_ip_signal(member, hostname, ip, ifi) do

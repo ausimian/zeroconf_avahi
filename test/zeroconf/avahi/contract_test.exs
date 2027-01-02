@@ -1,7 +1,8 @@
 Code.require_file("../../contract/loader.exs", __DIR__)
 
 defmodule Zeroconf.Avahi.ContractTest do
-  use ExUnit.Case, async: true
+  # Shared contract suite runs 100ms deadline-window tests sensitive to CI CPU contention.
+  use ExUnit.Case, async: false
 
   use Zeroconf.Contract.FakeSuite, fixture: Zeroconf.Avahi.Contract.FakeFixture
 
@@ -254,6 +255,90 @@ defmodule Zeroconf.Avahi.ContractTest do
                |> Enum.to_list()
 
       Helpers.assert_clean_state(FakeFixture, ctx)
+    end
+
+    test "exact-interface service response takes precedence over wildcard interface-0 stall" do
+      {:ok, ctx} = FakeFixture.start_server([])
+      on_exit(fn -> FakeFixture.stop_server(ctx) end)
+
+      inst_any = %Instance{name: "Pref", type: "_http._tcp", domain: "local", interface_index: 0}
+      inst_if2 = %Instance{name: "Pref", type: "_http._tcp", domain: "local", interface_index: 2}
+      inst_if5 = %Instance{name: "Pref", type: "_http._tcp", domain: "local", interface_index: 5}
+
+      :ok = FakeFixture.script_stalled_resolve_service(ctx, inst_any, self())
+
+      :ok =
+        FakeFixture.script_resolve_service(
+          ctx,
+          inst_if2,
+          {:ok, %{host: "exact-if2.local", port: 8002, txt: [], interface_index: 2}}
+        )
+
+      # Interface 2 must resolve via its exact script without consuming the wildcard stall.
+      assert {:ok, %Zeroconf.Service{host: "exact-if2.local", port: 8002, interface_index: 2}} =
+               Zeroconf.resolve_service(ctx.zc, inst_if2, timeout: 500)
+
+      refute_receive {:stalled_lookup, _}, 30
+
+      # Interface 5 still hits the preserved wildcard stall.
+      task = Task.async(fn -> Zeroconf.resolve_service(ctx.zc, inst_if5, timeout: 2_000) end)
+      assert_receive {:stalled_lookup, stall_token}, 1_000
+
+      :ok =
+        FakeFixture.release_stalled_lookup(
+          ctx,
+          stall_token,
+          {:ok, %{host: "wildcard.local", port: 8005, txt: [], interface_index: 5}}
+        )
+
+      assert {:ok, %Zeroconf.Service{host: "wildcard.local", port: 8005}} =
+               Task.await(task, 2_000)
+
+      Helpers.assert_clean_state(FakeFixture, ctx)
+    end
+
+    @tag :capture_log
+    test "early-cancelled dual-stack lookup retires sibling entries and never leaks across restart" do
+      {:ok, ctx} = FakeFixture.start_server(supervised: true)
+      on_exit(fn -> FakeFixture.stop_server(ctx) end)
+
+      v4 = {192, 0, 2, 60}
+      v6 = {0xFD00, 0, 0, 0, 0, 0, 0, 60}
+
+      :ok =
+        FakeFixture.script_resolve_host(ctx, "dual-cancel.local", [
+          {:address_added, v4, 2},
+          {:address_added, v6, 2}
+        ])
+
+      assert [^v4] =
+               ctx.zc
+               |> Zeroconf.resolve_host("dual-cancel.local", family: :any, timeout: 500)
+               |> Enum.take(1)
+
+      Helpers.wait_until(fn ->
+        Agent.get(ctx.scripts, fn map ->
+          not Enum.any?(Map.keys(map), &match?({:host_watch_sibling, _, _, _, _}, &1))
+        end)
+      end)
+
+      :ok = FakeFixture.disconnect(ctx, :connection_lost)
+
+      Helpers.wait_until(fn ->
+        case Supervisor.which_children(ctx.supervisor) do
+          [{_, pid, :worker, _}] when is_pid(pid) and pid != ctx.zc -> Process.alive?(pid)
+          _other -> false
+        end
+      end)
+
+      [{_, new_zc, :worker, _}] = Supervisor.which_children(ctx.supervisor)
+
+      assert [] =
+               new_zc
+               |> Zeroconf.resolve_host("dual-cancel.local", family: :any, timeout: 60)
+               |> Enum.to_list()
+
+      Helpers.assert_clean_state(FakeFixture, %{ctx | zc: new_zc})
     end
   end
 end
