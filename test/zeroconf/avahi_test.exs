@@ -209,6 +209,7 @@ defmodule Zeroconf.AvahiTest do
                          type: :txt,
                          class: :in,
                          rdata: <<3, "a=1">>,
+                         ttl: nil,
                          interface_index: 2
                        }}}
 
@@ -436,7 +437,13 @@ defmodule Zeroconf.AvahiTest do
 
       assert_receive {:zeroconf, ^ref,
                       {:record_added,
-                       %Record{name: "host.local", type: 13, class: :in, interface_index: 2} = rec}}
+                       %Record{
+                         name: "host.local",
+                         type: 13,
+                         class: :in,
+                         ttl: nil,
+                         interface_index: 2
+                       } = rec}}
 
       # Returned struct passes Zeroconf.Server's own Record validation (e.g. reconfirm_record / register_record)
       assert {:error, %Error{reason: :unsupported}} = Zeroconf.reconfirm_record(zc, rec)
@@ -1926,6 +1933,404 @@ defmodule Zeroconf.AvahiTest do
       assert_receive {:zeroconf, ^ref3b, {:error, %Error{reason: :disconnected}}}
       assert_receive {:DOWN, ^mon3, :process, ^zc3, {:disconnected, :killed}}
       refute_receive {:zeroconf, _, _}, 50
+    end
+  end
+
+  describe "option validation and observed record TTL (C15)" do
+    test "unknown and duplicate options are rejected before any D-Bus calls" do
+      {bus, zc} = start_zeroconf()
+      inst = %Instance{name: "Web", type: "_http._tcp", domain: "local", interface_index: 2}
+      rec = %Record{name: "host.local", type: :txt, rdata: <<3, "k=1">>, ttl: 120}
+
+      initial_trace = FakeDBus.trace(bus)
+
+      # Misspelled / unknown keys across all public operations
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :subtype}}} =
+               Zeroconf.register_service(zc,
+                 name: "Web",
+                 type: "_http._tcp",
+                 port: 4000,
+                 subtype: "_admin"
+               )
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :interfce_index}}} =
+               Zeroconf.register_alias(zc, "alias.local", {192, 168, 1, 50}, interfce_index: 4)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :ownr}}} =
+               Zeroconf.register_record(zc, rec, ownr: self())
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :interfce_index}}} =
+               Zeroconf.browse_services(zc, "_http._tcp", interfce_index: 4)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :ownr}}} =
+               Zeroconf.browse_service_types(zc, ownr: self())
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :deadline}}} =
+               Zeroconf.browse_domains(zc, deadline: 100)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :interfce_index}}} =
+               Zeroconf.watch_record(zc, "host.local", :txt, interfce_index: 4)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :ownr}}} =
+               Zeroconf.resolve_service(zc, inst, ownr: self())
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :interfce_index}}} =
+               Zeroconf.resolve_address(zc, {192, 168, 1, 50}, interfce_index: 4)
+
+      assert_raise Error, fn ->
+        Zeroconf.resolve_host(zc, "host.local", interfce_index: 4)
+      end
+
+      assert_raise Error, fn ->
+        Zeroconf.query_record(zc, "host.local", :txt, interfce_index: 4)
+      end
+
+      # Duplicate option keys
+      assert {:error, %Error{reason: :invalid_option, detail: {:duplicate_option, :port}}} =
+               Zeroconf.register_service(zc,
+                 name: "Web",
+                 type: "_http._tcp",
+                 port: 4000,
+                 port: 4001
+               )
+
+      assert {:error,
+              %Error{reason: :invalid_option, detail: {:duplicate_option, :interface_index}}} =
+               Zeroconf.register_alias(zc, "alias.local", {192, 168, 1, 50},
+                 interface_index: 1,
+                 interface_index: 2
+               )
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:duplicate_option, :domain}}} =
+               Zeroconf.browse_services(zc, "_http._tcp", domain: "local", domain: "example")
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:duplicate_option, :timeout}}} =
+               Zeroconf.resolve_address(zc, {192, 168, 1, 50}, timeout: 100, timeout: 200)
+
+      assert_raise Error, fn ->
+        Zeroconf.resolve_host(zc, "host.local", family: :inet, family: :inet6)
+      end
+
+      assert_raise Error, fn ->
+        Zeroconf.query_record(zc, "host.local", :txt, class: :in, class: :in)
+      end
+
+      # Zero D-Bus calls were issued for any of the rejected operations
+      assert FakeDBus.trace(bus) == initial_trace
+      assert FakeDBus.active_objects(bus) == %{}
+
+      # Unknown and duplicate options on update_record also make zero D-Bus calls
+      assert {:ok, ref} = Zeroconf.register_record(zc, rec)
+      trace_after_register = FakeDBus.trace(bus)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :shared}}} =
+               Zeroconf.update_record(zc, ref, <<3, "k=2">>, shared: true)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:duplicate_option, :ttl}}} =
+               Zeroconf.update_record(zc, ref, <<3, "k=2">>, ttl: 60, ttl: 120)
+
+      assert FakeDBus.trace(bus) == trace_after_register
+      assert :ok = Zeroconf.cancel(zc, ref)
+    end
+
+    test "out-of-range TTL, oversized rdata, and zero RR type/class are rejected before D-Bus calls" do
+      {bus, zc} = start_zeroconf()
+      oversized_rdata = :binary.copy(<<0>>, 65_536)
+
+      initial_trace = FakeDBus.trace(bus)
+
+      # Invalid publication TTLs: 0, -1, 0x1_0000_0000, nil
+      for bad_ttl <- [0, -1, 0x1_0000_0000, nil] do
+        bad_rec = %Record{name: "host.local", type: :txt, rdata: <<3, "k=1">>, ttl: bad_ttl}
+
+        assert {:error, %Error{reason: :invalid_option, detail: {:ttl, ^bad_ttl}}} =
+                 Zeroconf.register_record(zc, bad_rec)
+
+        assert {:error, %Error{reason: :invalid_option, detail: {:ttl, ^bad_ttl}}} =
+                 Zeroconf.register_alias(zc, "alias.local", {192, 168, 1, 50}, ttl: bad_ttl)
+      end
+
+      # Oversized rdata
+      oversized_rec = %Record{name: "host.local", type: :txt, rdata: oversized_rdata, ttl: 120}
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:rdata, :too_long}}} =
+               Zeroconf.register_record(zc, oversized_rec)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:rdata, :too_long}}} =
+               Zeroconf.reconfirm_record(zc, oversized_rec)
+
+      # Invalid RR type (0, > 65_535, non-portable atom) and RR class (0, > 65_535)
+      for bad_type <- [0, 65_536, :hinfo] do
+        bad_rec = %Record{name: "host.local", type: bad_type, rdata: <<1, 2>>, ttl: 120}
+
+        assert {:error, %Error{reason: :invalid_option, detail: {:type, ^bad_type}}} =
+                 Zeroconf.register_record(zc, bad_rec)
+
+        assert {:error, %Error{reason: :invalid_option, detail: {:type, ^bad_type}}} =
+                 Zeroconf.watch_record(zc, "host.local", bad_type)
+
+        assert {:error, %Error{reason: :invalid_option, detail: {:type, ^bad_type}}} =
+                 Zeroconf.reconfirm_record(zc, bad_rec)
+
+        assert_raise Error, fn ->
+          Zeroconf.query_record(zc, "host.local", bad_type)
+        end
+      end
+
+      for bad_class <- [0, 65_536, :ch] do
+        bad_rec = %Record{
+          name: "host.local",
+          type: :txt,
+          class: bad_class,
+          rdata: <<1, 2>>,
+          ttl: 120
+        }
+
+        assert {:error, %Error{reason: :invalid_option, detail: {:class, ^bad_class}}} =
+                 Zeroconf.register_record(zc, bad_rec)
+
+        assert {:error, %Error{reason: :invalid_option, detail: {:class, ^bad_class}}} =
+                 Zeroconf.watch_record(zc, "host.local", :txt, class: bad_class)
+
+        assert {:error, %Error{reason: :invalid_option, detail: {:class, ^bad_class}}} =
+                 Zeroconf.reconfirm_record(zc, bad_rec)
+
+        assert_raise Error, fn ->
+          Zeroconf.query_record(zc, "host.local", :txt, class: bad_class)
+        end
+      end
+
+      assert FakeDBus.trace(bus) == initial_trace
+      assert FakeDBus.active_objects(bus) == %{}
+
+      # update_record rejects invalid TTLs and oversized rdata before D-Bus calls
+      valid_rec = %Record{name: "host.local", type: :txt, rdata: <<3, "k=1">>, ttl: 120}
+      assert {:ok, ref} = Zeroconf.register_record(zc, valid_rec)
+      trace_after_register = FakeDBus.trace(bus)
+
+      for bad_ttl <- [0, -1, 0x1_0000_0000, nil] do
+        assert {:error, %Error{reason: :invalid_option, detail: {:ttl, ^bad_ttl}}} =
+                 Zeroconf.update_record(zc, ref, <<3, "k=2">>, ttl: bad_ttl)
+      end
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:rdata, :too_long}}} =
+               Zeroconf.update_record(zc, ref, oversized_rdata, ttl: 60)
+
+      assert FakeDBus.trace(bus) == trace_after_register
+      assert :ok = Zeroconf.cancel(zc, ref)
+
+      # Direct Zeroconf.Avahi backend callbacks enforce the same portable ranges
+      {:ok, backend_state} =
+        Zeroconf.Avahi.init(dbus: FakeDBus, dbus_opts: [bus: bus], watch_daemon: false)
+
+      trace_before_direct = FakeDBus.trace(bus)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:ttl, 0x1_0000_0000}},
+              ^backend_state} =
+               Zeroconf.Avahi.register_record(
+                 %Record{name: "host.local", type: :txt, rdata: <<1, 2>>, ttl: 0x1_0000_0000},
+                 [],
+                 backend_state
+               )
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:rdata, :too_long}},
+              ^backend_state} =
+               Zeroconf.Avahi.register_record(oversized_rec, [], backend_state)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:type, 0}}, ^backend_state} =
+               Zeroconf.Avahi.register_record(
+                 %Record{name: "host.local", type: 0, rdata: <<1, 2>>, ttl: 120},
+                 [],
+                 backend_state
+               )
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:class, 0}}, ^backend_state} =
+               Zeroconf.Avahi.watch_record("host.local", :txt, [class: 0], backend_state)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:ttl, 0x1_0000_0000}},
+              ^backend_state} =
+               Zeroconf.Avahi.update_record(1, <<1, 2>>, [ttl: 0x1_0000_0000], backend_state)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:rdata, :too_long}},
+              ^backend_state} =
+               Zeroconf.Avahi.update_record(1, oversized_rdata, [ttl: 60], backend_state)
+
+      assert FakeDBus.trace(bus) == trace_before_direct
+      :ok = Zeroconf.Avahi.terminate(:normal, backend_state)
+    end
+
+    test "observed records from watch_record and query_record report ttl: nil and drop wire code 0" do
+      {bus, zc} =
+        start_zeroconf(
+          bus_opts: [
+            scripts: %{
+              {:on_start, Messages.record_browser_interface()} => [
+                {:signals,
+                 [
+                   {"ItemNew", [2, 0, "query.local", 1, 16, [3, ?q, ?=, ?1], 4]},
+                   {"AllForNow", []}
+                 ]}
+              ]
+            }
+          ]
+        )
+
+      # query_record reports ttl: nil
+      assert [
+               %Record{
+                 name: "query.local",
+                 type: :txt,
+                 class: :in,
+                 rdata: <<3, "q=1">>,
+                 ttl: nil,
+                 interface_index: 2
+               } = queried
+             ] =
+               zc
+               |> Zeroconf.query_record("query.local", :txt, timeout: 100)
+               |> Enum.take(1)
+
+      # Observed ttl: nil is accepted by reconfirm_record (returns :unsupported on Avahi)
+      # and rejected by register_record (publication requires positive TTL).
+      assert {:error, %Error{reason: :unsupported}} = Zeroconf.reconfirm_record(zc, queried)
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:ttl, nil}}} =
+               Zeroconf.register_record(zc, queried)
+
+      # watch_record reports ttl: nil on both ItemNew and ItemRemove, and ignores wire type/class 0
+      assert {:ok, ref} = Zeroconf.watch_record(zc, "watch.local", :txt)
+      r_path = path_for(FakeDBus.active_objects(bus), Messages.record_browser_interface())
+
+      FakeDBus.emit_signal(
+        bus,
+        r_path,
+        Messages.record_browser_interface(),
+        "ItemNew",
+        [2, 0, "watch.local", 1, 0, [3, ?b, ?=, ?0], 4]
+      )
+
+      FakeDBus.emit_signal(
+        bus,
+        r_path,
+        Messages.record_browser_interface(),
+        "ItemNew",
+        [2, 0, "watch.local", 0, 16, [3, ?b, ?=, ?0], 4]
+      )
+
+      FakeDBus.emit_signal(
+        bus,
+        r_path,
+        Messages.record_browser_interface(),
+        "ItemNew",
+        [2, 0, "watch.local", 1, 16, [3, ?w, ?=, ?1], 4]
+      )
+
+      FakeDBus.emit_signal(
+        bus,
+        r_path,
+        Messages.record_browser_interface(),
+        "ItemRemove",
+        [2, 0, "watch.local", 1, 16, [3, ?w, ?=, ?1], 4]
+      )
+
+      assert_receive {:zeroconf, ^ref,
+                      {:record_added,
+                       %Record{
+                         name: "watch.local",
+                         type: :txt,
+                         class: :in,
+                         rdata: <<3, "w=1">>,
+                         ttl: nil,
+                         interface_index: 2
+                       }}}
+
+      assert_receive {:zeroconf, ^ref,
+                      {:record_removed,
+                       %Record{
+                         name: "watch.local",
+                         type: :txt,
+                         class: :in,
+                         rdata: <<3, "w=1">>,
+                         ttl: nil,
+                         interface_index: 2
+                       }}}
+
+      refute_received {:zeroconf, ^ref, _}
+
+      assert :ok = Zeroconf.cancel(zc, ref)
+    end
+
+    test "unknown and duplicate keys inside backend_opts are rejected cleanly without connecting" do
+      Process.flag(:trap_exit, true)
+      {:ok, bus} = FakeDBus.start_link()
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :call_timout}}} =
+               Zeroconf.start_link(
+                 backend: Zeroconf.Avahi,
+                 backend_opts: [dbus: FakeDBus, dbus_opts: [bus: bus], call_timout: 100]
+               )
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:unknown_option, :extra}}} =
+               Zeroconf.start_link(
+                 backend: Zeroconf.Avahi,
+                 backend_opts: [dbus: FakeDBus, dbus_opts: [bus: bus], extra: true]
+               )
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:duplicate_option, :call_timeout}}} =
+               Zeroconf.start_link(
+                 backend: Zeroconf.Avahi,
+                 backend_opts: [
+                   dbus: FakeDBus,
+                   dbus_opts: [bus: bus],
+                   call_timeout: 100,
+                   call_timeout: 200
+                 ]
+               )
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:duplicate_option, :watch_daemon}}} =
+               Zeroconf.start_link(
+                 backend: Zeroconf.Avahi,
+                 backend_opts: [
+                   dbus: FakeDBus,
+                   dbus_opts: [bus: bus],
+                   watch_daemon: true,
+                   watch_daemon: false
+                 ]
+               )
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:dbus, true}}} =
+               Zeroconf.start_link(
+                 backend: Zeroconf.Avahi,
+                 backend_opts: [dbus: true]
+               )
+
+      assert {:error, %Error{reason: :invalid_option, detail: {:call_timeout, 0x1_0000_0000}}} =
+               Zeroconf.start_link(
+                 backend: Zeroconf.Avahi,
+                 backend_opts: [
+                   dbus: FakeDBus,
+                   dbus_opts: [bus: bus],
+                   call_timeout: 0x1_0000_0000
+                 ]
+               )
+
+      # None of the invalid backend_opts opened a D-Bus connection
+      assert FakeDBus.trace(bus) == []
+
+      # All legitimate Avahi init options still succeed together
+      assert {:ok, zc} =
+               Zeroconf.start_link(
+                 backend: Zeroconf.Avahi,
+                 backend_opts: [
+                   dbus: FakeDBus,
+                   dbus_opts: [bus: bus],
+                   call_timeout: 2_000,
+                   max_retries: 3,
+                   watch_daemon: false
+                 ]
+               )
+
+      GenServer.stop(zc)
     end
   end
 
