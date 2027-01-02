@@ -1216,6 +1216,371 @@ defmodule Zeroconf.AvahiTest do
     end
   end
 
+  describe "late cleanup & monotonic deadlines (A8)" do
+    test "expired browser request while Avahi.Server is suspended leaves no D-Bus object, match, or handle on resume" do
+      {bus, zc} = start_zeroconf(backend_opts: [call_timeout: 50])
+      avahi_server = :sys.get_state(zc).backend_state.server
+
+      :sys.suspend(avahi_server)
+
+      try do
+        t0 = System.monotonic_time(:millisecond)
+
+        assert {:error, %Error{reason: :timeout}} =
+                 Zeroconf.browse_services(zc, "_http._tcp")
+
+        elapsed = System.monotonic_time(:millisecond) - t0
+        assert elapsed < 500
+
+        Process.sleep(1_300)
+      after
+        :sys.resume(avahi_server)
+      end
+
+      assert_clean_server_state(bus, zc, avahi_server)
+
+      trace = FakeDBus.trace(bus)
+      refute Enum.any?(trace, &match?({:call, %{member: "ServiceBrowserPrepare"}}, &1))
+      refute Enum.any?(trace, &match?({:call, %{member: "Start"}}, &1))
+      refute_receive {:zeroconf, _, _}, 50
+    end
+
+    test "stalled default register_service/2 returns structured timeout without exiting caller and frees EntryGroup" do
+      {bus, zc} = start_zeroconf(bus_opts: [auto_establish?: false])
+      avahi_server = :sys.get_state(zc).backend_state.server
+
+      t0 = System.monotonic_time(:millisecond)
+
+      assert {:error, %Error{reason: :timeout}} =
+               Zeroconf.register_service(zc,
+                 name: "DefaultStalled",
+                 type: "_http._tcp",
+                 port: 4000
+               )
+
+      elapsed = System.monotonic_time(:millisecond) - t0
+      assert elapsed >= 4_800 and elapsed < 5_800
+
+      assert_clean_server_state(bus, zc, avahi_server)
+      assert Enum.any?(FakeDBus.trace(bus), &match?({:call, %{member: "Free"}}, &1))
+      refute_receive {:zeroconf, _, _}, 50
+    end
+
+    test "single monotonic deadline covers both EntryGroup setup and establishment wait" do
+      parent = self()
+
+      FakeDBus.start_link(
+        auto_establish?: false,
+        scripts: %{
+          "EntryGroupNew" => [
+            {:callback,
+             fn _call, st ->
+               Process.sleep(60)
+               id = st.next_obj_id
+               path = "/Client0/EntryGroup#{id}"
+               [{conn_id, _owner}] = Map.to_list(st.connections)
+
+               obj = %{
+                 conn_id: conn_id,
+                 interface: Messages.entry_group_interface(),
+                 started?: false
+               }
+
+               updated = %{st | next_obj_id: id + 1, objects: Map.put(st.objects, path, obj)}
+               send(parent, :eg_created)
+               {{:ok, [path]}, updated}
+             end}
+          ]
+        }
+      )
+      |> then(fn {:ok, bus} ->
+        {:ok, zc} =
+          Zeroconf.start_link(
+            backend: Zeroconf.Avahi,
+            backend_opts: [dbus: FakeDBus, dbus_opts: [bus: bus], call_timeout: 120]
+          )
+
+        avahi_server = :sys.get_state(zc).backend_state.server
+        t0 = System.monotonic_time(:millisecond)
+
+        assert {:error, %Error{reason: :timeout}} =
+                 Zeroconf.register_service(zc, name: "Budgeted", type: "_http._tcp", port: 4000)
+
+        elapsed = System.monotonic_time(:millisecond) - t0
+        assert_received :eg_created
+        # Must time out around 120ms total (setup + wait), not 60ms + 120ms = 180ms.
+        assert elapsed < 165
+
+        assert_clean_server_state(bus, zc, avahi_server)
+        refute_receive {:zeroconf, _, _}, 50
+      end)
+    end
+
+    test "late ServiceBrowserPrepare success after timeout frees object without adding match or calling Start" do
+      parent = self()
+      {bus, zc} = start_zeroconf(backend_opts: [call_timeout: 50])
+      avahi_server = :sys.get_state(zc).backend_state.server
+
+      FakeDBus.set_script(bus, "ServiceBrowserPrepare", [
+        {:callback,
+         fn _call, st ->
+           send(parent, {:entered_prepare, self()})
+
+           receive do
+             :continue -> :ok
+           end
+
+           id = st.next_obj_id
+           path = "/Client0/ServiceBrowser#{id}"
+           [{conn_id, _owner}] = Map.to_list(st.connections)
+
+           obj = %{
+             conn_id: conn_id,
+             interface: Messages.service_browser_interface(),
+             started?: false
+           }
+
+           updated = %{st | next_obj_id: id + 1, objects: Map.put(st.objects, path, obj)}
+           {{:ok, [path]}, updated}
+         end}
+      ])
+
+      caller =
+        Task.async(fn ->
+          res = Zeroconf.browse_services(zc, "_http._tcp")
+          send(parent, {:caller_done, res})
+          # Stay alive while late setup finishes so any stray event would reach caller.
+          receive do
+            {:zeroconf, _, _} = stray -> send(parent, {:stray_event, stray})
+            :stop -> :ok
+          end
+        end)
+
+      assert_receive {:entered_prepare, bus_pid}
+      assert_receive {:caller_done, {:error, %Error{reason: :timeout}}}, 500
+
+      send(bus_pid, :continue)
+      assert_clean_server_state(bus, zc, avahi_server)
+
+      trace = FakeDBus.trace(bus)
+      assert Enum.any?(trace, &match?({:call, %{member: "Free"}}, &1))
+      refute Enum.any?(trace, &match?({:call, %{member: "Start"}}, &1))
+
+      send(caller.pid, :stop)
+      Task.await(caller, 1_000)
+      refute_receive {:stray_event, _}, 50
+    end
+
+    test "late Start() success with initial ItemNew after timeout removes match, frees browser, and delivers zero events" do
+      parent = self()
+      {bus, zc} = start_zeroconf(backend_opts: [call_timeout: 50])
+      avahi_server = :sys.get_state(zc).backend_state.server
+
+      FakeDBus.set_script(bus, "Start", [
+        {:callback,
+         fn %{path: path, interface: interface}, st ->
+           send(parent, {:entered_start, self()})
+
+           receive do
+             :continue -> :ok
+           end
+
+           signal = %{
+             path: path,
+             interface: interface,
+             member: "ItemNew",
+             body: [2, 0, "Ghost", "_http._tcp", "local", 4]
+           }
+
+           Enum.each(st.matches, fn {ref, %{conn_id: cid, owner: owner, rule: rule}} ->
+             if Map.get(rule, :path) == path and Map.get(rule, :interface) == interface do
+               send(owner, {:fake_dbus_signal, cid, ref, signal})
+             end
+           end)
+
+           {{:ok, []}, st}
+         end}
+      ])
+
+      caller =
+        Task.async(fn ->
+          res = Zeroconf.browse_services(zc, "_http._tcp")
+          send(parent, {:caller_done, res})
+
+          receive do
+            {:zeroconf, _, _} = stray -> send(parent, {:stray_event, stray})
+            :stop -> :ok
+          end
+        end)
+
+      assert_receive {:entered_start, bus_pid}
+      assert_receive {:caller_done, {:error, %Error{reason: :timeout}}}, 500
+
+      send(bus_pid, :continue)
+      assert_clean_server_state(bus, zc, avahi_server)
+
+      trace = FakeDBus.trace(bus)
+      assert Enum.any?(trace, &match?({:remove_match, _}, &1))
+      assert Enum.any?(trace, &match?({:call, %{member: "Free"}}, &1))
+
+      send(caller.pid, :stop)
+      Task.await(caller, 1_000)
+      refute_receive {:stray_event, _}, 50
+    end
+
+    test "late EntryGroup Commit() establishment after timeout frees EntryGroup while caller stays alive" do
+      parent = self()
+
+      {bus, zc} =
+        start_zeroconf(bus_opts: [auto_establish?: false], backend_opts: [call_timeout: 50])
+
+      avahi_server = :sys.get_state(zc).backend_state.server
+
+      FakeDBus.set_script(bus, "Commit", [
+        {:callback,
+         fn %{path: path}, st ->
+           send(parent, {:entered_commit, self()})
+
+           receive do
+             :continue -> :ok
+           end
+
+           signal = %{
+             path: path,
+             interface: Messages.entry_group_interface(),
+             member: "StateChanged",
+             body: [Flags.entry_group_established(), ""]
+           }
+
+           Enum.each(st.matches, fn {ref, %{conn_id: cid, owner: owner, rule: rule}} ->
+             if Map.get(rule, :path) == path and
+                  Map.get(rule, :interface) == Messages.entry_group_interface() do
+               send(owner, {:fake_dbus_signal, cid, ref, signal})
+             end
+           end)
+
+           {{:ok, []}, st}
+         end}
+      ])
+
+      caller =
+        Task.async(fn ->
+          res = Zeroconf.register_service(zc, name: "LateEst", type: "_http._tcp", port: 4000)
+          send(parent, {:caller_done, res})
+
+          receive do
+            {:zeroconf, _, _} = stray -> send(parent, {:stray_event, stray})
+            :stop -> :ok
+          end
+        end)
+
+      assert_receive {:entered_commit, bus_pid}
+      assert_receive {:caller_done, {:error, %Error{reason: :timeout}}}, 500
+
+      send(bus_pid, :continue)
+      assert_clean_server_state(bus, zc, avahi_server)
+
+      trace = FakeDBus.trace(bus)
+      assert Enum.any?(trace, &match?({:remove_match, _}, &1))
+      assert Enum.any?(trace, &match?({:call, %{member: "Free"}}, &1))
+
+      send(caller.pid, :stop)
+      Task.await(caller, 1_000)
+      refute_receive {:stray_event, _}, 50
+    end
+
+    test "core :deadline opt is honored across callbacks and expired sync updates skip D-Bus mutation" do
+      {:ok, bus} = FakeDBus.start_link()
+
+      {:ok, backend_state} =
+        Zeroconf.Avahi.init(dbus: FakeDBus, dbus_opts: [bus: bus], call_timeout: 5_000)
+
+      past = System.monotonic_time(:millisecond) - 10
+
+      assert {:error, %Error{reason: :timeout}, ^backend_state} =
+               Zeroconf.Avahi.browse_services("_http._tcp", [deadline: past], backend_state)
+
+      assert {:error, %Error{reason: :timeout}, ^backend_state} =
+               Zeroconf.Avahi.register_service(
+                 [name: "Past", type: "_http._tcp", port: 4000, deadline: past],
+                 backend_state
+               )
+
+      assert {:error, %Error{reason: :timeout}, ^backend_state} =
+               Zeroconf.Avahi.resolve_address({192, 168, 1, 50}, [deadline: past], backend_state)
+
+      assert FakeDBus.active_objects(bus) == %{}
+      :ok = Zeroconf.Avahi.terminate(:normal, backend_state)
+
+      # Suspended Avahi.Server during update_service_txt / update_record times out at call_timeout
+      # and never mutates D-Bus after resume.
+      {bus2, zc2} = start_zeroconf(backend_opts: [call_timeout: 50])
+      avahi_server2 = :sys.get_state(zc2).backend_state.server
+
+      rec = %Record{name: "host.local", type: :txt, rdata: <<3, "k=1">>, ttl: 120}
+
+      assert {:ok, svc_ref, _} =
+               Zeroconf.register_service(zc2, name: "Up", type: "_http._tcp", port: 4000)
+
+      assert {:ok, rec_ref} = Zeroconf.register_record(zc2, rec)
+
+      :sys.suspend(avahi_server2)
+
+      try do
+        assert {:error, %Error{reason: :timeout}} =
+                 Zeroconf.update_service_txt(zc2, svc_ref, [{"stale", "1"}])
+
+        assert {:error, %Error{reason: :timeout}} =
+                 Zeroconf.update_record(zc2, rec_ref, <<3, "k=9">>, ttl: 60)
+
+        Process.sleep(60)
+      after
+        :sys.resume(avahi_server2)
+      end
+
+      _ = :sys.get_state(avahi_server2)
+
+      trace2 = FakeDBus.trace(bus2)
+      refute Enum.any?(trace2, &match?({:call, %{member: "UpdateServiceTxt"}}, &1))
+
+      refute Enum.any?(trace2, fn
+               {:call, %{member: "AddRecord", args: [_, _, _, "host.local", 1, 16, 60, _]}} ->
+                 true
+
+               _ ->
+                 false
+             end)
+
+      assert :ok = Zeroconf.cancel(zc2, svc_ref)
+      assert :ok = Zeroconf.cancel(zc2, rec_ref)
+      assert FakeDBus.active_objects(bus2) == %{}
+    end
+  end
+
+  defp assert_clean_server_state(bus, zc, avahi_server) do
+    # Synchronize both processes so any in-flight casts or cleanup complete.
+    _ = :sys.get_state(avahi_server)
+    _ = :sys.get_state(zc)
+    _ = :sys.get_state(avahi_server)
+
+    zc_state = :sys.get_state(zc)
+    server_state = :sys.get_state(avahi_server)
+
+    assert zc_state.registry.refs == %{}
+    assert zc_state.pending == %{}
+    assert zc_state.backend_state.active_handles == %{}
+    assert zc_state.backend_state.pending == %{}
+
+    assert server_state.handles == %{}
+    assert server_state.by_path == %{}
+    assert server_state.by_token == %{}
+    assert server_state.by_match_ref == %{}
+
+    assert FakeDBus.active_objects(bus) == %{}
+    # Only the 2 daemon watches (Server2.StateChanged + NameOwnerChanged) remain.
+    assert map_size(FakeDBus.active_matches(bus)) == 2
+  end
+
   defp path_for(objects, interface) do
     {path, _} = Enum.find(objects, fn {_path, obj} -> obj.interface == interface end)
     path

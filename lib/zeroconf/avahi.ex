@@ -69,6 +69,9 @@ defmodule Zeroconf.Avahi do
   @default_call_timeout 5_000
   @default_max_retries 5
   @call_timeout_grace 1_000
+  @pending_timeout_grace 25
+
+  @type deadline :: integer() | :infinity
 
   @type handle_kind ::
           :service
@@ -90,11 +93,17 @@ defmodule Zeroconf.Avahi do
           | :resolve_service_meta
           | :resolve_address
 
+  @type pending_entry :: %{
+          kind: pending_kind(),
+          deadline: deadline(),
+          timer_ref: reference() | nil
+        }
+
   @type state :: %__MODULE__{
           server: pid(),
           call_timeout: timeout(),
           active_handles: %{optional(Server.handle_id()) => handle_kind()},
-          pending: %{optional(pending_token()) => pending_kind()}
+          pending: %{optional(pending_token()) => pending_entry()}
         }
 
   defstruct [
@@ -156,6 +165,7 @@ defmodule Zeroconf.Avahi do
     host = Keyword.get(opts, :host, nil)
     if_idx = Keyword.get(opts, :interface_index, 0)
     auto_rename = Keyword.get(opts, :auto_rename, false)
+    deadline = call_deadline(opts, state.call_timeout)
 
     spec = %{
       interface: Flags.interface_from_index(if_idx),
@@ -170,17 +180,35 @@ defmodule Zeroconf.Avahi do
       subtypes: Keyword.get(opts, :subtypes, [])
     }
 
-    reg_opts = [auto_rename: auto_rename, timeout: state.call_timeout]
-    token = make_ref()
-    :ok = Server.start_register_service(state.server, token, spec, reg_opts)
-    {:pending, token, put_pending(state, token, {:register_service, domain})}
+    if deadline_expired?(deadline) do
+      {:error, to_error(:timeout), state}
+    else
+      reg_opts = [auto_rename: auto_rename, deadline: deadline]
+      token = make_ref()
+      :ok = Server.start_register_service(state.server, token, spec, reg_opts)
+
+      {:pending, token,
+       put_pending(state, token, {:register_service, domain}, deadline, @pending_timeout_grace)}
+    end
   end
 
   @impl Zeroconf.Backend
   def update_service_txt(handle_id, txt, %__MODULE__{} = state) do
-    gen_timeout = call_timeout_with_grace(state.call_timeout)
+    deadline = deadline_for_timeout(state.call_timeout)
 
-    case safe_call(fn -> Server.update_service_txt(state.server, handle_id, txt, gen_timeout) end) do
+    if deadline_expired?(deadline) do
+      {:error, to_error(:timeout), state}
+    else
+      do_update_service_txt(state, handle_id, txt, deadline)
+    end
+  end
+
+  defp do_update_service_txt(state, handle_id, txt, deadline) do
+    gen_timeout = remaining_ms(deadline)
+
+    case safe_call(fn ->
+           Server.update_service_txt(state.server, handle_id, txt, gen_timeout, deadline)
+         end) do
       :ok -> {:ok, state}
       {:error, reason} -> {:error, to_error(reason), state}
     end
@@ -189,6 +217,7 @@ defmodule Zeroconf.Avahi do
   @impl Zeroconf.Backend
   def register_alias(hostname, ip, opts, %__MODULE__{} = state) do
     if_idx = Keyword.get(opts, :interface_index, 0)
+    deadline = call_deadline(opts, state.call_timeout)
 
     spec = %{
       interface: Flags.interface_from_index(if_idx),
@@ -198,10 +227,16 @@ defmodule Zeroconf.Avahi do
       address: format_ip(ip)
     }
 
-    reg_opts = [timeout: state.call_timeout]
-    token = make_ref()
-    :ok = Server.start_register_alias(state.server, token, spec, reg_opts)
-    {:pending, token, put_pending(state, token, :register_alias)}
+    if deadline_expired?(deadline) do
+      {:error, to_error(:timeout), state}
+    else
+      reg_opts = [deadline: deadline]
+      token = make_ref()
+      :ok = Server.start_register_alias(state.server, token, spec, reg_opts)
+
+      {:pending, token,
+       put_pending(state, token, :register_alias, deadline, @pending_timeout_grace)}
+    end
   end
 
   @impl Zeroconf.Backend
@@ -222,18 +257,24 @@ defmodule Zeroconf.Avahi do
         rdata: record.rdata
       }
 
-      do_register_record(state, spec)
+      do_register_record(state, spec, call_deadline(opts, state.call_timeout))
     else
       {:error, reason} ->
         {:error, to_error(reason), state}
     end
   end
 
-  defp do_register_record(state, spec) do
-    reg_opts = [timeout: state.call_timeout]
-    token = make_ref()
-    :ok = Server.start_register_record(state.server, token, spec, reg_opts)
-    {:pending, token, put_pending(state, token, :register_record)}
+  defp do_register_record(state, spec, deadline) do
+    if deadline_expired?(deadline) do
+      {:error, to_error(:timeout), state}
+    else
+      reg_opts = [deadline: deadline]
+      token = make_ref()
+      :ok = Server.start_register_record(state.server, token, spec, reg_opts)
+
+      {:pending, token,
+       put_pending(state, token, :register_record, deadline, @pending_timeout_grace)}
+    end
   end
 
   @impl Zeroconf.Backend
@@ -242,18 +283,26 @@ defmodule Zeroconf.Avahi do
 
     case validate_avahi_ttl(ttl) do
       :ok ->
-        do_update_record(state, handle_id, rdata, ttl)
+        do_update_record(state, handle_id, rdata, ttl, call_deadline(opts, state.call_timeout))
 
       {:error, reason} ->
         {:error, to_error(reason), state}
     end
   end
 
-  defp do_update_record(state, handle_id, rdata, ttl) do
-    gen_timeout = call_timeout_with_grace(state.call_timeout)
+  defp do_update_record(state, handle_id, rdata, ttl, deadline) do
+    if deadline_expired?(deadline) do
+      {:error, to_error(:timeout), state}
+    else
+      call_update_record(state, handle_id, rdata, ttl, deadline)
+    end
+  end
+
+  defp call_update_record(state, handle_id, rdata, ttl, deadline) do
+    gen_timeout = remaining_ms(deadline)
 
     case safe_call(fn ->
-           Server.update_record(state.server, handle_id, rdata, ttl, gen_timeout)
+           Server.update_record(state.server, handle_id, rdata, ttl, gen_timeout, deadline)
          end) do
       :ok -> {:ok, state}
       {:error, reason} -> {:error, to_error(reason), state}
@@ -270,7 +319,7 @@ defmodule Zeroconf.Avahi do
       flags: 0
     }
 
-    start_watcher(state, :service_browser, params)
+    start_watcher(state, :service_browser, params, opts)
   end
 
   @impl Zeroconf.Backend
@@ -282,7 +331,7 @@ defmodule Zeroconf.Avahi do
       flags: 0
     }
 
-    start_watcher(state, :service_type_browser, params)
+    start_watcher(state, :service_type_browser, params, opts)
   end
 
   @impl Zeroconf.Backend
@@ -297,7 +346,7 @@ defmodule Zeroconf.Avahi do
       flags: 0
     }
 
-    start_watcher(state, :domain_browser, params)
+    start_watcher(state, :domain_browser, params, opts)
   end
 
   @impl Zeroconf.Backend
@@ -313,7 +362,7 @@ defmodule Zeroconf.Avahi do
         flags: 0
       }
 
-      start_watcher(state, :record_browser, params)
+      start_watcher(state, :record_browser, params, opts)
     else
       {:error, reason} ->
         {:error, to_error(reason), state}
@@ -332,46 +381,58 @@ defmodule Zeroconf.Avahi do
       flags: 0
     }
 
-    start_watcher(state, :host_name_resolver, params)
+    start_watcher(state, :host_name_resolver, params, opts)
   end
 
   @impl Zeroconf.Backend
   def resolve_service_meta(%Instance{} = instance, opts, %__MODULE__{} = state) do
-    timeout = Keyword.get(opts, :timeout, state.call_timeout)
+    deadline = resolve_deadline(opts, state.call_timeout)
     family = Keyword.get(opts, :family, :any)
 
-    params = %{
-      interface: Flags.interface_from_index(instance.interface_index),
-      protocol: Flags.proto_unspec(),
-      name: instance.name,
-      type: instance.type,
-      domain: instance.domain || "",
-      aprotocol: Flags.proto_from_family(family),
-      flags: Flags.lookup_flags(no_address: true),
-      timeout: timeout
-    }
+    if deadline_expired?(deadline) do
+      {:error, to_error(:timeout), state}
+    else
+      params = %{
+        interface: Flags.interface_from_index(instance.interface_index),
+        protocol: Flags.proto_unspec(),
+        name: instance.name,
+        type: instance.type,
+        domain: instance.domain || "",
+        aprotocol: Flags.proto_from_family(family),
+        flags: Flags.lookup_flags(no_address: true),
+        deadline: deadline
+      }
 
-    token = make_ref()
-    :ok = Server.start_resolve_service_meta(state.server, token, params)
-    {:pending, token, put_pending(state, token, :resolve_service_meta)}
+      token = make_ref()
+      :ok = Server.start_resolve_service_meta(state.server, token, params)
+
+      {:pending, token,
+       put_pending(state, token, :resolve_service_meta, deadline, @pending_timeout_grace)}
+    end
   end
 
   @impl Zeroconf.Backend
   def resolve_address(ip, opts, %__MODULE__{} = state) do
-    timeout = Keyword.get(opts, :timeout, state.call_timeout)
+    deadline = resolve_deadline(opts, state.call_timeout)
     if_idx = Keyword.get(opts, :interface_index, 0)
 
-    params = %{
-      interface: Flags.interface_from_index(if_idx),
-      protocol: Flags.proto_unspec(),
-      address: format_ip(ip),
-      flags: reverse_lookup_flags(ip),
-      timeout: timeout
-    }
+    if deadline_expired?(deadline) do
+      {:error, to_error(:timeout), state}
+    else
+      params = %{
+        interface: Flags.interface_from_index(if_idx),
+        protocol: Flags.proto_unspec(),
+        address: format_ip(ip),
+        flags: reverse_lookup_flags(ip),
+        deadline: deadline
+      }
 
-    token = make_ref()
-    :ok = Server.start_resolve_address(state.server, token, params)
-    {:pending, token, put_pending(state, token, :resolve_address)}
+      token = make_ref()
+      :ok = Server.start_resolve_address(state.server, token, params)
+
+      {:pending, token,
+       put_pending(state, token, :resolve_address, deadline, @pending_timeout_grace)}
+    end
   end
 
   @impl Zeroconf.Backend
@@ -387,7 +448,8 @@ defmodule Zeroconf.Avahi do
       {nil, _pending} ->
         {:retired, state}
 
-      {_kind, next_pending} ->
+      {entry, next_pending} ->
+        cancel_timer_safe(entry.timer_ref)
         :ok = Server.cancel_pending_async(state.server, token)
         {:retired, %{state | pending: next_pending}}
     end
@@ -395,13 +457,28 @@ defmodule Zeroconf.Avahi do
 
   @impl Zeroconf.Backend
   def handle_info({:avahi_disconnected, reason}, %__MODULE__{} = state) do
+    cancel_all_pending_timers(state.pending)
     events = disconnect_events(state.active_handles, reason)
     {:stop, {:disconnected, reason}, events, %{state | active_handles: %{}, pending: %{}}}
   end
 
   def handle_info({:EXIT, server_pid, reason}, %__MODULE__{server: server_pid} = state) do
+    cancel_all_pending_timers(state.pending)
     events = disconnect_events(state.active_handles, reason)
     {:stop, {:disconnected, reason}, events, %{state | active_handles: %{}, pending: %{}}}
+  end
+
+  def handle_info({:avahi_pending_timeout, token}, %__MODULE__{} = state) do
+    case Map.pop(state.pending, token) do
+      {nil, _pending} ->
+        {:ok, [], state}
+
+      {_entry, next_pending} ->
+        :ok = Server.cancel_pending_async(state.server, token)
+
+        {:ok, [{:pending_reply, token, {:error, to_error(:timeout)}}],
+         %{state | pending: next_pending}}
+    end
   end
 
   def handle_info({:avahi_pending_reply, token, raw_result}, %__MODULE__{} = state) do
@@ -410,8 +487,16 @@ defmodule Zeroconf.Avahi do
         maybe_cancel_late_handle(state, raw_result)
         {:ok, [], state}
 
-      {kind, next_pending} ->
-        translate_pending_reply(%{state | pending: next_pending}, token, kind, raw_result)
+      {entry, next_pending} ->
+        cancel_timer_safe(entry.timer_ref)
+        next_state = %{state | pending: next_pending}
+
+        if not match?({:error, _}, raw_result) and deadline_expired?(entry.deadline) do
+          maybe_cancel_late_handle(next_state, raw_result)
+          {:ok, [{:pending_reply, token, {:error, to_error(:timeout)}}], next_state}
+        else
+          translate_pending_reply(next_state, token, entry.kind, raw_result)
+        end
     end
   end
 
@@ -529,8 +614,28 @@ defmodule Zeroconf.Avahi do
     :ok
   end
 
-  defp put_pending(state, token, kind) do
-    %{state | pending: Map.put(state.pending, token, kind)}
+  defp put_pending(state, token, kind, deadline, timer_grace) do
+    timer_ref = maybe_start_pending_timer(token, deadline, timer_grace)
+    entry = %{kind: kind, deadline: deadline, timer_ref: timer_ref}
+    %{state | pending: Map.put(state.pending, token, entry)}
+  end
+
+  defp maybe_start_pending_timer(_token, :infinity, _grace), do: nil
+
+  defp maybe_start_pending_timer(token, deadline, grace)
+       when is_integer(deadline) and is_integer(grace) and grace >= 0 do
+    Process.send_after(self(), {:avahi_pending_timeout, token}, remaining_ms(deadline) + grace)
+  end
+
+  defp cancel_timer_safe(nil), do: :ok
+
+  defp cancel_timer_safe(timer_ref) do
+    _ = Process.cancel_timer(timer_ref, info: false)
+    :ok
+  end
+
+  defp cancel_all_pending_timers(pending) do
+    Enum.each(pending, fn {_token, entry} -> cancel_timer_safe(entry.timer_ref) end)
   end
 
   defp translate_handle_event(state, handle_id, _kind, {:error, reason}) do
@@ -617,11 +722,59 @@ defmodule Zeroconf.Avahi do
   # Helpers
   # ---------------------------------------------------------------------------
 
-  defp start_watcher(state, kind, params) do
-    token = make_ref()
-    :ok = Server.start_watcher(state.server, token, kind, params)
-    {:pending, token, put_pending(state, token, {:watcher, kind})}
+  defp start_watcher(state, kind, params, opts) do
+    deadline = call_deadline(opts, state.call_timeout)
+
+    if deadline_expired?(deadline) do
+      {:error, to_error(:timeout), state}
+    else
+      token = make_ref()
+      :ok = Server.start_watcher(state.server, token, kind, Map.put(params, :deadline, deadline))
+      {:pending, token, put_pending(state, token, {:watcher, kind}, deadline, 0)}
+    end
   end
+
+  defp now_ms, do: :erlang.monotonic_time(:millisecond)
+
+  defp call_deadline(opts, call_timeout) do
+    min_deadline(opt_deadline(opts), deadline_for_timeout(call_timeout))
+  end
+
+  defp resolve_deadline(opts, call_timeout) do
+    case Keyword.fetch(opts, :deadline) do
+      {:ok, :infinity} ->
+        :infinity
+
+      {:ok, deadline} when is_integer(deadline) ->
+        deadline
+
+      _other ->
+        opts
+        |> Keyword.get(:timeout, call_timeout)
+        |> deadline_for_timeout()
+    end
+  end
+
+  defp opt_deadline(opts) do
+    case Keyword.get(opts, :deadline) do
+      :infinity -> :infinity
+      deadline when is_integer(deadline) -> deadline
+      _other -> :infinity
+    end
+  end
+
+  defp deadline_for_timeout(:infinity), do: :infinity
+  defp deadline_for_timeout(ms) when is_integer(ms) and ms >= 0, do: now_ms() + ms
+
+  defp min_deadline(:infinity, deadline), do: deadline
+  defp min_deadline(deadline, :infinity), do: deadline
+  defp min_deadline(a, b) when is_integer(a) and is_integer(b), do: min(a, b)
+
+  defp deadline_expired?(:infinity), do: false
+  defp deadline_expired?(deadline) when is_integer(deadline), do: now_ms() >= deadline
+
+  defp remaining_ms(:infinity), do: :infinity
+  defp remaining_ms(deadline) when is_integer(deadline), do: max(deadline - now_ms(), 0)
 
   defp put_handle(state, handle_id, kind) do
     %{state | active_handles: Map.put(state.active_handles, handle_id, kind)}

@@ -843,6 +843,8 @@ defmodule Zeroconf.Avahi.ServerLawsTest do
   laws "Server" do
     postlude "postlude/server"
 
+    cutoff &:erlang.monotonic_time/1
+
     dynamic &ServerLawDBus.connect/1
     dynamic &ServerLawDBus.close/1
     dynamic &ServerLawDBus.call/3

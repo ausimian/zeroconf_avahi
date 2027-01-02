@@ -581,6 +581,88 @@ defmodule Zeroconf.Avahi.ServerTest do
       :ok = Server.stop(server)
     end
 
+    test "cancel_pending during watcher and EntryGroup setup with infinite deadline frees objects and emits no reply" do
+      parent = self()
+      {bus, server} = start_server(sink: self(), watch_daemon: false, call_timeout: :infinity)
+
+      # 1. Cancel watcher mid-ServiceBrowserPrepare while deadline is :infinity.
+      FakeDBus.set_script(bus, "ServiceBrowserPrepare", [
+        {:callback,
+         fn _call, st ->
+           send(parent, {:prepare_entered, self()})
+
+           receive do
+             :continue -> :ok
+           end
+
+           id = st.next_obj_id
+           path = "/Client0/ServiceBrowser#{id}"
+           [{conn_id, _owner}] = Map.to_list(st.connections)
+
+           obj = %{
+             conn_id: conn_id,
+             interface: Messages.service_browser_interface(),
+             started?: false
+           }
+
+           updated = %{st | next_obj_id: id + 1, objects: Map.put(st.objects, path, obj)}
+           {{:ok, [path]}, updated}
+         end}
+      ])
+
+      tok1 = make_ref()
+
+      :ok =
+        Server.start_watcher(server, tok1, :service_browser, %{
+          type: "_http._tcp",
+          deadline: :infinity
+        })
+
+      assert_receive {:prepare_entered, bus_pid1}
+      :ok = Server.cancel_pending_async(server, tok1)
+      send(bus_pid1, :continue)
+
+      st1 = :sys.get_state(server)
+      assert st1.handles == %{}
+      assert st1.by_path == %{}
+      assert st1.by_token == %{}
+      assert FakeDBus.active_objects(bus) == %{}
+      assert FakeDBus.active_matches(bus) == %{}
+      refute_receive {:avahi_pending_reply, ^tok1, _}, 50
+
+      # 2. Cancel registration mid-AddService while deadline is :infinity.
+      FakeDBus.set_script(bus, "AddService", [
+        {:callback,
+         fn _call, st ->
+           send(parent, {:add_service_entered, self()})
+
+           receive do
+             :continue -> :ok
+           end
+
+           {{:ok, []}, st}
+         end}
+      ])
+
+      tok2 = make_ref()
+      :ok = Server.start_register_service(server, tok2, @service_spec, deadline: :infinity)
+
+      assert_receive {:add_service_entered, bus_pid2}
+      :ok = Server.cancel_pending_async(server, tok2)
+      send(bus_pid2, :continue)
+
+      st2 = :sys.get_state(server)
+      assert st2.handles == %{}
+      assert st2.by_path == %{}
+      assert st2.by_token == %{}
+      assert FakeDBus.active_objects(bus) == %{}
+      assert FakeDBus.active_matches(bus) == %{}
+      refute Enum.any?(FakeDBus.trace(bus), &match?({:call, %{member: "Commit"}}, &1))
+      refute_receive {:avahi_pending_reply, ^tok2, _}, 50
+
+      :ok = Server.stop(server)
+    end
+
     test "ignores malformed signals and frees browser on Failure signal" do
       {bus, server} = start_server()
       {:ok, id} = Server.browse_domains(server, %{browser_type: Flags.domain_browser_browse()})
