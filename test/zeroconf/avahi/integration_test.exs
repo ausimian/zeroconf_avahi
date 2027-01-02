@@ -28,7 +28,7 @@ defmodule Zeroconf.Avahi.IntegrationTest do
                  txt: [{"auto", "true"}]
                )
 
-      assert {:ok, browse_ref} = Zeroconf.browse_services(zc, svc_type)
+      assert {:ok, browse_ref} = Zeroconf.browse_services(zc, svc_type, into: self())
       instance = wait_for_service_added(browse_ref, svc_name, svc_type)
 
       assert {:ok, %Service{name: ^svc_name, port: 4100, host: host} = resolved} =
@@ -61,7 +61,9 @@ defmodule Zeroconf.Avahi.IntegrationTest do
                  subtypes: ["_admin"]
                )
 
-      assert {:ok, browse_ref} = Zeroconf.browse_services(zc, svc_type, domain: "local")
+      assert {:ok, browse_ref} =
+               Zeroconf.browse_services(zc, svc_type, domain: "local", into: self())
+
       instance = wait_for_service_and_all_for_now(browse_ref, svc_name, svc_type)
 
       assert %Instance{
@@ -74,7 +76,10 @@ defmodule Zeroconf.Avahi.IntegrationTest do
       assert if_idx > 0
 
       assert {:ok, sub_ref} =
-               Zeroconf.browse_services(zc, "_admin._sub.#{svc_type}", domain: "local")
+               Zeroconf.browse_services(zc, "_admin._sub.#{svc_type}",
+                 domain: "local",
+                 into: self()
+               )
 
       _sub_instance = wait_for_service_added(sub_ref, svc_name, svc_type)
 
@@ -117,7 +122,7 @@ defmodule Zeroconf.Avahi.IntegrationTest do
                  txt: initial_txt
                )
 
-      assert {:ok, browse_ref} = Zeroconf.browse_services(zc, svc_type)
+      assert {:ok, browse_ref} = Zeroconf.browse_services(zc, svc_type, into: self())
       instance = wait_for_service_added(browse_ref, svc_name, svc_type)
       assert :ok = Zeroconf.cancel(zc, browse_ref)
 
@@ -228,13 +233,13 @@ defmodule Zeroconf.Avahi.IntegrationTest do
                  port: 4325
                )
 
-      assert {:ok, type_ref} = Zeroconf.browse_service_types(zc, domain: "local")
+      assert {:ok, type_ref} = Zeroconf.browse_service_types(zc, domain: "local", into: self())
       wait_for_service_type_and_all_for_now(type_ref, svc_type)
 
-      assert {:ok, browse_dom_ref} = Zeroconf.browse_domains(zc, type: :browse)
+      assert {:ok, browse_dom_ref} = Zeroconf.browse_domains(zc, type: :browse, into: self())
       wait_for_all_for_now(browse_dom_ref)
 
-      assert {:ok, reg_dom_ref} = Zeroconf.browse_domains(zc, type: :register)
+      assert {:ok, reg_dom_ref} = Zeroconf.browse_domains(zc, type: :register, into: self())
       wait_for_all_for_now(reg_dom_ref)
 
       assert :ok = Zeroconf.cancel(zc, reg_dom_ref)
@@ -250,7 +255,7 @@ defmodule Zeroconf.Avahi.IntegrationTest do
       rdata_v1 = <<4, "k=v1">>
       rdata_v2 = <<4, "k=v2">>
 
-      assert {:ok, watch_ref} = Zeroconf.watch_record(zc, rec_name, :txt)
+      assert {:ok, watch_ref} = Zeroconf.watch_record(zc, rec_name, :txt, into: self())
 
       record = %Record{
         name: rec_name,
@@ -506,7 +511,7 @@ defmodule Zeroconf.Avahi.IntegrationTest do
                )
 
       assert {:ok, browse_ref} =
-               Zeroconf.browse_services(zc, svc_type, interface_index: if_idx)
+               Zeroconf.browse_services(zc, svc_type, interface_index: if_idx, into: self())
 
       instance = wait_for_service_added(browse_ref, svc_name, svc_type)
       assert :ok = Zeroconf.cancel(zc, browse_ref)
@@ -697,7 +702,8 @@ defmodule Zeroconf.Avahi.IntegrationTest do
                  port: 4339
                )
 
-      assert {:ok, browse_ref} = Zeroconf.browse_services(zc, svc_type, domain: "local")
+      assert {:ok, browse_ref} =
+               Zeroconf.browse_services(zc, svc_type, domain: "local", into: self())
 
       # Collect all :service_added events for this service through :all_for_now and a
       # brief settle window so any uncoalesced dual-stack duplicate would be observed.
@@ -749,6 +755,138 @@ defmodule Zeroconf.Avahi.IntegrationTest do
       assert :ok = Zeroconf.cancel(zc, browse_ref)
       assert_clean_live_handles(zc, avahi_server)
     end
+
+    test "default lazy streams for browse_services and watch_record enumerate, re-enumerate, and clean up against avahi-daemon" do
+      zc = start_zeroconf(backend: Zeroconf.Avahi)
+      avahi_server = :sys.get_state(zc).backend_state.server
+      token = unique_token()
+      svc_name = "zc-stream-#{token}"
+      svc_type = unique_service_type(token)
+      rec_name = "zc-stream-rec-#{token}.local"
+      rdata = <<6, "mode=1">>
+
+      # Lazy creation opens zero Avahi browsers until enumeration starts.
+      browse_stream = Zeroconf.browse_services(zc, svc_type, domain: "local")
+      record_stream = Zeroconf.watch_record(zc, rec_name, :txt)
+      assert_clean_live_handles(zc, avahi_server)
+
+      assert {:ok, svc_reg_ref, %Service{name: ^svc_name, type: ^svc_type}} =
+               Zeroconf.register_service(zc,
+                 name: svc_name,
+                 type: svc_type,
+                 port: 4340
+               )
+
+      assert {:ok, rec_reg_ref} =
+               Zeroconf.register_record(zc, %Record{
+                 name: rec_name,
+                 type: :txt,
+                 class: :in,
+                 rdata: rdata,
+                 ttl: 120
+               })
+
+      # 1. Enumerate browse_services stream twice (re-enumeration) with early halt via Enum.take(1).
+      for _round <- 1..2 do
+        assert [{:service_added, %Instance{name: ^svc_name, type: ^svc_type}}] =
+                 browse_stream
+                 |> Stream.filter(fn
+                   {:service_added, %Instance{name: ^svc_name, type: ^svc_type}} -> true
+                   _other -> false
+                 end)
+                 |> Enum.take(1)
+
+        # Only the two published registrations remain open on avahi_server.
+        assert_live_handle_count(zc, avahi_server, 2)
+      end
+
+      # 2. Enumerate watch_record stream with early halt via Enum.take(1).
+      assert [{:record_added, %Record{name: ^rec_name, type: :txt, rdata: ^rdata, ttl: nil}}] =
+               record_stream
+               |> Stream.filter(fn
+                 {:record_added, %Record{name: ^rec_name, type: :txt, rdata: ^rdata}} -> true
+                 _other -> false
+               end)
+               |> Enum.take(1)
+
+      assert_live_handle_count(zc, avahi_server, 2)
+
+      assert :ok = Zeroconf.cancel(zc, rec_reg_ref)
+      assert :ok = Zeroconf.cancel(zc, svc_reg_ref)
+      assert_clean_live_handles(zc, avahi_server)
+    end
+
+    test "browse_services with into: pid delivers {ref, event} to a distinct recipient and cleans up on cancel or exit" do
+      zc = start_zeroconf(backend: Zeroconf.Avahi)
+      avahi_server = :sys.get_state(zc).backend_state.server
+      token = unique_token()
+      svc_name = "zc-into-#{token}"
+      svc_type = unique_service_type(token)
+      parent = self()
+
+      assert {:ok, reg_ref, %Service{}} =
+               Zeroconf.register_service(zc,
+                 name: svc_name,
+                 type: svc_type,
+                 port: 4341
+               )
+
+      recipient =
+        spawn(fn ->
+          receive do
+            {ref, {:service_added, %Instance{name: ^svc_name, type: ^svc_type} = inst}} ->
+              send(parent, {:recipient_added, ref, inst})
+          end
+
+          receive do
+            :stop -> :ok
+          end
+        end)
+
+      assert {:ok, browse_ref} =
+               Zeroconf.browse_services(zc, svc_type, domain: "local", into: recipient)
+
+      assert_receive {:recipient_added, ^browse_ref, %Instance{name: ^svc_name, type: ^svc_type}},
+                     @receive_timeout
+
+      refute_receive {^browse_ref, _}, 50
+
+      assert :ok = Zeroconf.cancel(zc, browse_ref)
+      assert_live_handle_count(zc, avahi_server, 1)
+      send(recipient, :stop)
+
+      # Recipient death cleans up the live Avahi browser automatically.
+      ephemeral =
+        spawn(fn ->
+          receive do
+            :die -> :ok
+          end
+        end)
+
+      mon = Process.monitor(ephemeral)
+
+      assert {:ok, _ref2} =
+               Zeroconf.browse_services(zc, svc_type, domain: "local", into: ephemeral)
+
+      assert_live_handle_count(zc, avahi_server, 2)
+
+      send(ephemeral, :die)
+      assert_receive {:DOWN, ^mon, :process, ^ephemeral, :normal}, @receive_timeout
+
+      eventually_value(fn ->
+        _ = :sys.get_state(zc)
+        _ = :sys.get_state(avahi_server)
+
+        if map_size(:sys.get_state(avahi_server).handles) == 1 do
+          {:ok, :cleaned}
+        else
+          :retry
+        end
+      end)
+
+      assert :ok = Zeroconf.cancel(zc, reg_ref)
+      assert_clean_live_handles(zc, avahi_server)
+    end
   end
 
   # ---------------------------------------------------------------------------
@@ -792,7 +930,7 @@ defmodule Zeroconf.Avahi.IntegrationTest do
     assert {:ok, reg_ref, %Service{}} =
              Zeroconf.register_service(zc, name: svc_name, type: svc_type, port: 4328)
 
-    assert {:ok, browse_ref} = Zeroconf.browse_services(zc, svc_type)
+    assert {:ok, browse_ref} = Zeroconf.browse_services(zc, svc_type, into: self())
     instance = wait_for_service_added(browse_ref, svc_name, svc_type)
     assert :ok = Zeroconf.cancel(zc, browse_ref)
 
@@ -835,6 +973,25 @@ defmodule Zeroconf.Avahi.IntegrationTest do
     assert zc_state.backend_state.pending_child_tokens == %{}
     assert zc_state.backend_state.pending_host_handles == %{}
     assert server_state.handles == %{}
+  end
+
+  defp assert_live_handle_count(zc, avahi_server, expected) do
+    eventually_value(fn ->
+      _ = :sys.get_state(avahi_server)
+      _ = :sys.get_state(zc)
+      _ = :sys.get_state(avahi_server)
+
+      zc_state = :sys.get_state(zc)
+      server_state = :sys.get_state(avahi_server)
+
+      if map_size(zc_state.registry.refs) == expected and
+           map_size(zc_state.backend_state.active_handles) == expected and
+           map_size(server_state.handles) == expected do
+        {:ok, :matched}
+      else
+        :retry
+      end
+    end)
   end
 
   defp discover_global_ipv6_ips(zc, host_name) do
