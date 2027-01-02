@@ -340,6 +340,137 @@ defmodule Zeroconf.Avahi.IntegrationTest do
       assert_clean_live_handles(zc, avahi_server)
     end
 
+    test "update_record on shared aliases withdraws old addresses without stale leftovers for IPv4 and IPv6" do
+      zc = start_zeroconf(backend: Zeroconf.Avahi)
+      avahi_server = :sys.get_state(zc).backend_state.server
+      token = unique_token()
+
+      # 1. IPv4 shared alias: register .141 and .143, update .141 -> .142, cancel both -> []
+      sh4_alias = "zc-shupd4-#{token}.local"
+      ip4_141 = {192, 0, 2, 141}
+      ip4_142 = {192, 0, 2, 142}
+      ip4_143 = {192, 0, 2, 143}
+      {:ok, rdata4_142} = Rdata.encode_a(ip4_142)
+
+      assert {:ok, sh4_ref1} = Zeroconf.register_alias(zc, sh4_alias, ip4_141, shared: true)
+      assert {:ok, sh4_ref2} = Zeroconf.register_alias(zc, sh4_alias, ip4_143, shared: true)
+
+      assert MapSet.new(Zeroconf.resolve_host(zc, sh4_alias, family: :inet, timeout: 1_500)) ==
+               MapSet.new([ip4_141, ip4_143])
+
+      assert :ok = Zeroconf.update_record(zc, sh4_ref1, rdata4_142, ttl: 60)
+
+      eventually_value(fn ->
+        ips = MapSet.new(Zeroconf.resolve_host(zc, sh4_alias, family: :inet, timeout: 500))
+        if ips == MapSet.new([ip4_142, ip4_143]), do: {:ok, ips}, else: :retry
+      end)
+
+      assert :ok = Zeroconf.cancel(zc, sh4_ref1)
+      assert :ok = Zeroconf.cancel(zc, sh4_ref2)
+
+      eventually_value(fn ->
+        case Enum.to_list(Zeroconf.resolve_host(zc, sh4_alias, family: :inet, timeout: 300)) do
+          [] -> {:ok, :empty}
+          _still_cached -> :retry
+        end
+      end)
+
+      # 2. IPv6 shared alias: register ::141 and ::143, update ::141 -> ::142, cancel both -> []
+      sh6_alias = "zc-shupd6-#{token}.local"
+      ip6_141 = {0x2001, 0x0DB8, 0, 0, 0, 0, 0, 0x0141}
+      ip6_142 = {0x2001, 0x0DB8, 0, 0, 0, 0, 0, 0x0142}
+      ip6_143 = {0x2001, 0x0DB8, 0, 0, 0, 0, 0, 0x0143}
+      {:ok, rdata6_142} = Rdata.encode_aaaa(ip6_142)
+
+      assert {:ok, sh6_ref1} = Zeroconf.register_alias(zc, sh6_alias, ip6_141, shared: true)
+      assert {:ok, sh6_ref2} = Zeroconf.register_alias(zc, sh6_alias, ip6_143, shared: true)
+
+      assert MapSet.new(Zeroconf.resolve_host(zc, sh6_alias, family: :inet6, timeout: 1_500)) ==
+               MapSet.new([ip6_141, ip6_143])
+
+      assert :ok = Zeroconf.update_record(zc, sh6_ref1, rdata6_142, ttl: 60)
+
+      eventually_value(fn ->
+        ips = MapSet.new(Zeroconf.resolve_host(zc, sh6_alias, family: :inet6, timeout: 500))
+        if ips == MapSet.new([ip6_142, ip6_143]), do: {:ok, ips}, else: :retry
+      end)
+
+      assert :ok = Zeroconf.cancel(zc, sh6_ref1)
+      assert :ok = Zeroconf.cancel(zc, sh6_ref2)
+
+      eventually_value(fn ->
+        case Enum.to_list(Zeroconf.resolve_host(zc, sh6_alias, family: :inet6, timeout: 300)) do
+          [] -> {:ok, :empty}
+          _still_cached -> :retry
+        end
+      end)
+
+      assert_clean_live_handles(zc, avahi_server)
+    end
+
+    test "update_record on unique alias rejects conflicting IP with :collision and preserves original registration for IPv4 and IPv6" do
+      zc = start_zeroconf(backend: Zeroconf.Avahi)
+      avahi_server = :sys.get_state(zc).backend_state.server
+      token = unique_token()
+
+      # 1. IPv4 unique alias: two identical registrations -> updating one to a conflicting IP collides and rolls back
+      uq4_alias = "zc-uqcol4-#{token}.local"
+      ip4_1 = {192, 0, 2, 161}
+      ip4_2 = {192, 0, 2, 162}
+      {:ok, rdata4_2} = Rdata.encode_a(ip4_2)
+
+      assert {:ok, uq4_ref1} = Zeroconf.register_alias(zc, uq4_alias, ip4_1, ttl: 120)
+      assert {:ok, uq4_ref2} = Zeroconf.register_alias(zc, uq4_alias, ip4_1, ttl: 120)
+
+      assert {:error, %Error{reason: :collision}} =
+               Zeroconf.update_record(zc, uq4_ref1, rdata4_2, ttl: 60)
+
+      # Cancel handle 2 and verify handle 1's rolled-back original IP is still live (and ip4_2 is absent)
+      assert :ok = Zeroconf.cancel(zc, uq4_ref2)
+      Process.sleep(1_200)
+
+      assert MapSet.new(Zeroconf.resolve_host(zc, uq4_alias, family: :inet, timeout: 1_500)) ==
+               MapSet.new([ip4_1])
+
+      assert :ok = Zeroconf.cancel(zc, uq4_ref1)
+
+      eventually_value(fn ->
+        case Enum.to_list(Zeroconf.resolve_host(zc, uq4_alias, family: :inet, timeout: 300)) do
+          [] -> {:ok, :empty}
+          _still_cached -> :retry
+        end
+      end)
+
+      # 2. IPv6 unique alias: two identical registrations -> updating one to a conflicting IP collides and rolls back
+      uq6_alias = "zc-uqcol6-#{token}.local"
+      ip6_1 = {0x2001, 0x0DB8, 0, 0, 0, 0, 0, 0x0161}
+      ip6_2 = {0x2001, 0x0DB8, 0, 0, 0, 0, 0, 0x0162}
+      {:ok, rdata6_2} = Rdata.encode_aaaa(ip6_2)
+
+      assert {:ok, uq6_ref1} = Zeroconf.register_alias(zc, uq6_alias, ip6_1, ttl: 120)
+      assert {:ok, uq6_ref2} = Zeroconf.register_alias(zc, uq6_alias, ip6_1, ttl: 120)
+
+      assert {:error, %Error{reason: :collision}} =
+               Zeroconf.update_record(zc, uq6_ref1, rdata6_2, ttl: 60)
+
+      assert :ok = Zeroconf.cancel(zc, uq6_ref2)
+      Process.sleep(1_200)
+
+      assert MapSet.new(Zeroconf.resolve_host(zc, uq6_alias, family: :inet6, timeout: 1_500)) ==
+               MapSet.new([ip6_1])
+
+      assert :ok = Zeroconf.cancel(zc, uq6_ref1)
+
+      eventually_value(fn ->
+        case Enum.to_list(Zeroconf.resolve_host(zc, uq6_alias, family: :inet6, timeout: 300)) do
+          [] -> {:ok, :empty}
+          _still_cached -> :retry
+        end
+      end)
+
+      assert_clean_live_handles(zc, avahi_server)
+    end
+
     test "returns {:error, :collision} when auto_rename: false and renames when auto_rename: true" do
       zc = start_zeroconf(backend: Zeroconf.Avahi)
       token = unique_token()

@@ -75,8 +75,11 @@ defmodule Zeroconf.Avahi do
       can be published under the same alias hostname.
     * `:ttl` (default `120`, range `1..0xFFFF_FFFF`) is passed directly to
       `AddRecord`.
-    * Alias handles support in-place updates via `update_record/4`
-      (`AddRecord` with `AVAHI_PUBLISH_UPDATE`).
+    * Alias handles support updates via `update_record/4`, which resets,
+      re-adds the record with its original publish flags, and re-commits the
+      handle's `EntryGroup` (rolling back to the previous record on collision
+      or failure) so shared withdrawals and unique collision checks are
+      enforced reliably on Avahi 0.8.
     * Because `AddRecord` only publishes the forward `A` or `AAAA` record, it
       never creates or overwrites reverse PTR entries for the IP address.
 
@@ -154,6 +157,7 @@ defmodule Zeroconf.Avahi do
   @type pending_kind ::
           {:register_service, String.t()}
           | :register_record
+          | :update_record
           | {:watcher, watcher_kind()}
           | {:host_watch, pending_host_watch()}
           | :resolve_service_meta
@@ -391,7 +395,7 @@ defmodule Zeroconf.Avahi do
     ttl = Keyword.get(opts, :ttl, Flags.default_ttl_host_name())
 
     with :ok <- validate_rdata(rdata),
-         :ok <- validate_avahi_ttl(ttl) do
+         :ok <- Options.validate_publish_ttl(ttl) do
       do_update_record(state, handle_id, rdata, ttl, call_deadline(opts, state.call_timeout))
     else
       {:error, reason} ->
@@ -403,18 +407,11 @@ defmodule Zeroconf.Avahi do
     if deadline_expired?(deadline) do
       {:error, to_error(:timeout), state}
     else
-      call_update_record(state, handle_id, rdata, ttl, deadline)
-    end
-  end
+      token = make_ref()
+      :ok = Server.start_update_record(state.server, token, handle_id, rdata, ttl, deadline)
 
-  defp call_update_record(state, handle_id, rdata, ttl, deadline) do
-    gen_timeout = remaining_ms(deadline)
-
-    case safe_call(fn ->
-           Server.update_record(state.server, handle_id, rdata, ttl, gen_timeout, deadline)
-         end) do
-      :ok -> {:ok, state}
-      {:error, reason} -> {:error, to_error(reason), state}
+      {:pending, token,
+       put_pending(state, token, :update_record, deadline, @pending_timeout_grace)}
     end
   end
 
@@ -673,6 +670,10 @@ defmodule Zeroconf.Avahi do
 
   defp translate_pending_reply(state, token, :register_record, {:ok, handle_id, {:record, _est}}) do
     {:ok, [{:pending_reply, token, {:handle, handle_id}}], put_handle(state, handle_id, :record)}
+  end
+
+  defp translate_pending_reply(state, token, :update_record, :ok) do
+    {:ok, [{:pending_reply, token, :ok}], state}
   end
 
   defp translate_pending_reply(state, token, {:watcher, kind}, {:ok, handle_id}) do

@@ -240,7 +240,7 @@ defmodule Zeroconf.Avahi.ServerTest do
       :ok = Server.stop(server)
     end
 
-    test "register_alias sets AVAHI_PUBLISH_NO_REVERSE and register_record updates with AVAHI_PUBLISH_UPDATE" do
+    test "register_alias sets AVAHI_PUBLISH_NO_REVERSE and update_record resets, re-adds without UPDATE, and commits" do
       {bus, server} = start_server()
 
       assert {:ok, alias_id, {:alias, %{name: "alias.local"}}} =
@@ -273,16 +273,121 @@ defmodule Zeroconf.Avahi.ServerTest do
                  false
              end)
 
+      unique_flag = Flags.publish_unique()
+
       assert Enum.any?(trace, fn
-               {:call, %{member: "AddRecord", args: [_, _, flags, "alias.local", 1, 16, 60, _]}} ->
+               {:call,
+                %{
+                  member: "AddRecord",
+                  args: [-1, -1, ^unique_flag, "alias.local", 1, 16, 60, [3, ?a, ?=, ?2]]
+                }} ->
+                 true
+
+               _ ->
+                 false
+             end)
+
+      refute Enum.any?(trace, fn
+               {:call, %{member: "AddRecord", args: [_, _, flags | _]}} ->
                  band(flags, Flags.publish_update()) == Flags.publish_update()
 
                _ ->
                  false
              end)
 
+      assert Enum.any?(trace, &match?({:call, %{member: "Reset"}}, &1))
+
       assert :ok = Server.cancel(server, alias_id)
       assert :ok = Server.cancel(server, rec_id)
+      assert FakeDBus.active_objects(bus) == %{}
+      :ok = Server.stop(server)
+    end
+
+    test "update_record rolls back on sync CollisionError or async StateChanged(:collision) and preserves handle" do
+      {bus, server} = start_server()
+
+      assert {:ok, rec_id, {:record, _}} =
+               Server.register_record(server, %{
+                 name: "u.local",
+                 class: Flags.dns_class_in(),
+                 type: Flags.dns_type_a(),
+                 ttl: 120,
+                 rdata: <<192, 0, 2, 1>>
+               })
+
+      # 1. Synchronous CollisionError on AddRecord triggers rollback to <<192, 0, 2, 1>>, ttl: 120
+      FakeDBus.set_script(bus, "AddRecord", [
+        {:reply, {:error, {:dbus_error, {Messages.collision_error(), "Local name collision"}}}}
+      ])
+
+      assert {:error, :collision} = Server.update_record(server, rec_id, <<192, 0, 2, 2>>, 60)
+
+      # Handle remains active with the original spec restored
+      assert map_size(FakeDBus.active_objects(bus)) == 1
+
+      assert :sys.get_state(server).handles[rec_id].machine.registration ==
+               {:record,
+                %{
+                  interface: -1,
+                  protocol: -1,
+                  flags: Flags.publish_unique(),
+                  name: "u.local",
+                  class: 1,
+                  type: 1,
+                  ttl: 120,
+                  rdata: <<192, 0, 2, 1>>
+                }}
+
+      # 2. Asynchronous StateChanged(:collision) after Commit also rolls back and preserves handle
+      FakeDBus.set_script(bus, "Commit", [
+        {:callback,
+         fn %{path: path}, st ->
+           send_state(st, path, Flags.entry_group_collision(), "network conflict")
+           {{:ok, []}, st}
+         end}
+      ])
+
+      assert {:error, :collision} = Server.update_record(server, rec_id, <<192, 0, 2, 3>>, 90)
+      assert map_size(FakeDBus.active_objects(bus)) == 1
+
+      assert :sys.get_state(server).handles[rec_id].machine.registration
+             |> elem(1)
+             |> Map.get(:rdata) ==
+               <<192, 0, 2, 1>>
+
+      # Subsequent valid update still succeeds on the preserved handle
+      assert :ok = Server.update_record(server, rec_id, <<192, 0, 2, 4>>, 45)
+
+      assert :sys.get_state(server).handles[rec_id].machine.registration
+             |> elem(1)
+             |> Map.get(:rdata) ==
+               <<192, 0, 2, 4>>
+
+      assert :ok = Server.cancel(server, rec_id)
+      assert FakeDBus.active_objects(bus) == %{}
+      :ok = Server.stop(server)
+    end
+
+    test "update_record rollback failure frees EntryGroup and notifies sink" do
+      {bus, server} = start_server(sink: self())
+
+      assert {:ok, rec_id, {:record, _}} =
+               Server.register_record(server, %{
+                 name: "unrec.local",
+                 class: Flags.dns_class_in(),
+                 type: Flags.dns_type_a(),
+                 ttl: 120,
+                 rdata: <<192, 0, 2, 1>>
+               })
+
+      # Both the update AddRecord and the rollback AddRecord fail with CollisionError
+      FakeDBus.set_script(bus, "AddRecord", [
+        {:reply, {:error, {:dbus_error, {Messages.collision_error(), "update conflict"}}}},
+        {:reply, {:error, {:dbus_error, {Messages.collision_error(), "rollback conflict"}}}}
+      ])
+
+      assert {:error, :collision} = Server.update_record(server, rec_id, <<192, 0, 2, 2>>, 60)
+      assert_receive {:avahi_event, ^rec_id, {:error, :collision}}
       assert FakeDBus.active_objects(bus) == %{}
       :ok = Server.stop(server)
     end

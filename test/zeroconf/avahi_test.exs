@@ -1,7 +1,7 @@
 defmodule Zeroconf.AvahiTest do
   use ExUnit.Case, async: true
 
-  import Bitwise, only: [band: 2, bor: 2]
+  import Bitwise, only: [band: 2]
 
   alias Zeroconf.Avahi.Codec.{Flags, Messages}
   alias Zeroconf.Avahi.Test.{FakeDBus, LayerDependencies}
@@ -123,13 +123,19 @@ defmodule Zeroconf.AvahiTest do
 
       trace = FakeDBus.trace(bus)
 
-      # Must never invoke AddAddress (AddRecord publishes forward A/AAAA without reverse PTR)
+      # Must never invoke AddAddress or AVAHI_PUBLISH_UPDATE on AddRecord
       refute Enum.any?(trace, &match?({:call, %{member: "AddAddress"}}, &1))
+
+      refute Enum.any?(trace, fn
+               {:call, %{member: "AddRecord", args: [_, _, flags | _]}} ->
+                 band(flags, Flags.publish_update()) == Flags.publish_update()
+
+               _ ->
+                 false
+             end)
 
       unique_flag = Flags.publish_unique()
       shared_flag = Flags.publish_allow_multiple()
-      unique_update_flag = bor(unique_flag, Flags.publish_update())
-      shared_update_flag = bor(shared_flag, Flags.publish_update())
 
       assert Enum.any?(trace, fn
                {:call,
@@ -162,7 +168,7 @@ defmodule Zeroconf.AvahiTest do
                   args: [
                     4,
                     -1,
-                    ^unique_update_flag,
+                    ^unique_flag,
                     "alias4.local",
                     1,
                     1,
@@ -183,13 +189,34 @@ defmodule Zeroconf.AvahiTest do
                   args: [
                     4,
                     -1,
-                    ^shared_update_flag,
+                    ^shared_flag,
                     "alias6.local",
                     1,
                     28,
                     90,
                     [0x20, 0x01, 0x0D, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
                   ]
+                }} ->
+                 true
+
+               _ ->
+                 false
+             end)
+
+      # Conflicting update_record/4 on a unique alias rolls back and returns %Error{reason: :collision}
+      FakeDBus.set_script(bus, "AddRecord", [
+        {:reply, {:error, {:dbus_error, {Messages.collision_error(), "Local name collision"}}}}
+      ])
+
+      assert {:error, %Error{reason: :collision}} =
+               Zeroconf.update_record(zc, r4, <<192, 168, 1, 99>>, ttl: 30)
+
+      # Rollback restored the previous record and kept the handle alive and cancellable
+      assert Enum.any?(FakeDBus.trace(bus) |> Enum.take(-4), fn
+               {:call,
+                %{
+                  member: "AddRecord",
+                  args: [4, -1, ^unique_flag, "alias4.local", 1, 1, 60, [192, 168, 1, 51]]
                 }} ->
                  true
 

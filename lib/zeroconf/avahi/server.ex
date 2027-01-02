@@ -52,6 +52,13 @@ defmodule Zeroconf.Avahi.Server do
 
   @type waiter :: GenServer.from() | {:async, pid(), term()} | nil
 
+  @type record_update_state :: %{
+          phase: :updating | :rolling_back,
+          old_spec: EntryGroup.record_spec(),
+          new_spec: EntryGroup.record_spec(),
+          failure_reason: term() | nil
+        }
+
   @type handle_entry :: %{
           id: handle_id(),
           token: term() | nil,
@@ -63,7 +70,8 @@ defmodule Zeroconf.Avahi.Server do
           waiter: waiter(),
           timer_ref: reference() | nil,
           deadline: deadline(),
-          machine: EntryGroup.t() | nil
+          machine: EntryGroup.t() | nil,
+          record_update: record_update_state() | nil
         }
 
   @type pending_call_entry :: %{
@@ -217,7 +225,11 @@ defmodule Zeroconf.Avahi.Server do
     sync_register(server, :record, spec, opts, call_timeout)
   end
 
-  @doc "Updates the `rdata` and `ttl` of an established raw record `EntryGroup` in place."
+  @doc """
+  Updates the `rdata` and `ttl` of an established raw record `EntryGroup` by
+  resetting, re-adding with its original publish flags, and re-committing,
+  rolling back to the previous record on collision or failure.
+  """
   @spec update_record(
           GenServer.server(),
           handle_id(),
@@ -323,6 +335,22 @@ defmodule Zeroconf.Avahi.Server do
   def start_register_record(server, token, spec, opts \\ [])
       when is_map(spec) and is_list(opts) do
     GenServer.cast(server, {:start_register, token, {:record, spec}, opts, self()})
+  end
+
+  @doc "Enqueues a non-blocking record update for `token` and delivers `{:avahi_pending_reply, token, result}` to sink."
+  @spec start_update_record(
+          GenServer.server(),
+          term(),
+          handle_id(),
+          binary(),
+          pos_integer(),
+          deadline()
+        ) :: :ok
+  def start_update_record(server, token, handle_id, rdata, ttl, deadline \\ :infinity) do
+    GenServer.cast(
+      server,
+      {:start_update_record, token, handle_id, rdata, ttl, deadline, self()}
+    )
   end
 
   @doc "Enqueues a non-blocking browser/watcher start for `token` and delivers `{:avahi_pending_reply, token, result}` to sink."
@@ -507,12 +535,12 @@ defmodule Zeroconf.Avahi.Server do
     handle_entry_group_update(state, handle_id, {:update_txt, txt}, deadline)
   end
 
-  def handle_call({:update_record, handle_id, rdata, ttl}, _from, state) do
-    handle_entry_group_update(state, handle_id, {:update_record, rdata, ttl}, :infinity)
+  def handle_call({:update_record, handle_id, rdata, ttl}, from, state) do
+    handle_record_update(state, handle_id, rdata, ttl, :infinity, from, nil)
   end
 
-  def handle_call({:update_record, handle_id, rdata, ttl, deadline}, _from, state) do
-    handle_entry_group_update(state, handle_id, {:update_record, rdata, ttl}, deadline)
+  def handle_call({:update_record, handle_id, rdata, ttl, deadline}, from, state) do
+    handle_record_update(state, handle_id, rdata, ttl, deadline, from, nil)
   end
 
   def handle_call({:browse_services, params}, {caller_pid, _tag}, state) do
@@ -635,6 +663,15 @@ defmodule Zeroconf.Avahi.Server do
   end
 
   def handle_cast(
+        {:start_update_record, token, _handle_id, _rdata, _ttl, _deadline, caller_pid},
+        %__MODULE__{connected?: false} = state
+      ) do
+    waiter = {:async, effective_sink(state, caller_pid), token}
+    reply_pending_terminal(waiter, token, {:error, :disconnected})
+    {:noreply, state}
+  end
+
+  def handle_cast(
         {:start_watcher, token, _kind, _params, caller_pid},
         %__MODULE__{connected?: false} = state
       ) do
@@ -666,6 +703,14 @@ defmodule Zeroconf.Avahi.Server do
     handle_register(state, registration, opts, waiter, caller_pid, token)
   end
 
+  def handle_cast(
+        {:start_update_record, token, handle_id, rdata, ttl, deadline, caller_pid},
+        state
+      ) do
+    waiter = {:async, effective_sink(state, caller_pid), token}
+    handle_record_update(state, handle_id, rdata, ttl, deadline, waiter, token)
+  end
+
   def handle_cast({:start_watcher, token, kind, params, caller_pid}, state) do
     sink = effective_sink(state, caller_pid)
     waiter = {:async, sink, token}
@@ -689,6 +734,9 @@ defmodule Zeroconf.Avahi.Server do
   @impl GenServer
   def handle_info({:handle_timeout, handle_id}, state) do
     case Map.fetch(state.handles, handle_id) do
+      {:ok, %{record_update: upd} = entry} when upd != nil ->
+        {:noreply, timeout_record_update(state, entry, upd)}
+
       {:ok, %{waiter: waiter} = entry} when waiter != nil ->
         next_state = timeout_handle_entry(state, entry)
         {:noreply, next_state}
@@ -1533,6 +1581,470 @@ defmodule Zeroconf.Avahi.Server do
     end
   end
 
+  defp handle_record_update(state, handle_id, rdata, ttl, deadline, waiter, token) do
+    case consume_pending_cancel(token) do
+      {:cancelled, froms} ->
+        ack_cancel_froms(froms)
+        {:noreply, state}
+
+      :none ->
+        start_validated_record_update(state, handle_id, rdata, ttl, deadline, waiter, token)
+    end
+  end
+
+  defp start_validated_record_update(state, handle_id, rdata, ttl, deadline, waiter, token) do
+    with :ok <- validate_deadline(deadline, :deadline),
+         :ok <- check_not_expired(deadline),
+         {:ok, entry, old_spec, new_spec} <-
+           fetch_updatable_record(state, handle_id, rdata, ttl) do
+      execute_record_update(state, entry, old_spec, new_spec, deadline, waiter, token)
+    else
+      {:error, reason} ->
+        reply_pending_terminal(waiter, token, {:error, reason})
+        {:noreply, state}
+    end
+  end
+
+  defp check_not_expired(deadline) do
+    if deadline_expired?(deadline), do: {:error, :timeout}, else: :ok
+  end
+
+  defp fetch_updatable_record(state, handle_id, rdata, ttl) do
+    case Map.fetch(state.handles, handle_id) do
+      {:ok, %{kind: :entry_group, record_update: upd}} when upd != nil ->
+        {:error, :not_established}
+
+      {:ok, %{kind: :entry_group, machine: machine} = entry} ->
+        validate_record_update_machine(entry, machine, rdata, ttl)
+
+      {:ok, _other_kind} ->
+        {:error, :not_an_entry_group}
+
+      :error ->
+        {:error, :not_found}
+    end
+  end
+
+  defp validate_record_update_machine(_entry, %EntryGroup{phase: :freed}, _rdata, _ttl) do
+    {:error, :freed}
+  end
+
+  defp validate_record_update_machine(
+         entry,
+         %EntryGroup{phase: :established, registration: {:record, old_spec}},
+         rdata,
+         ttl
+       ) do
+    if is_binary(rdata) and is_integer(ttl) and ttl >= 1 and ttl <= @max_u32 do
+      {:ok, entry, old_spec, %{old_spec | rdata: rdata, ttl: ttl}}
+    else
+      {:error, :invalid_update}
+    end
+  end
+
+  defp validate_record_update_machine(_entry, %EntryGroup{phase: :established}, _rdata, _ttl) do
+    {:error, :not_a_record}
+  end
+
+  defp validate_record_update_machine(_entry, _machine, _rdata, _ttl) do
+    {:error, :not_established}
+  end
+
+  defp execute_record_update(state, entry, old_spec, new_spec, deadline, waiter, token) do
+    case check_setup_aborted(token, deadline) do
+      {:cancelled, froms} ->
+        ack_cancel_froms(froms)
+        {:noreply, state}
+
+      :timeout ->
+        reply_pending_terminal(waiter, token, {:error, :timeout})
+        {:noreply, state}
+
+      :ok ->
+        reset_for_record_update(state, entry, old_spec, new_spec, deadline, waiter, token)
+    end
+  end
+
+  defp reset_for_record_update(state, entry, old_spec, new_spec, deadline, waiter, token) do
+    call_timeout = bounded_call_timeout(state.call_timeout, deadline)
+
+    case state.dbus.call(state.conn, Messages.entry_group_reset(entry.path), call_timeout) do
+      {:ok, _reply} ->
+        add_for_record_update(state, entry, old_spec, new_spec, deadline, waiter, token)
+
+      {:error, :disconnected} ->
+        disconnect_and_reply(state, waiter, token)
+
+      {:error, reason} ->
+        reply_pending_terminal(waiter, token, {:error, normalize_update_error(reason)})
+        {:noreply, state}
+    end
+  end
+
+  defp add_for_record_update(state, entry, old_spec, new_spec, deadline, waiter, token) do
+    call_timeout = bounded_call_timeout(state.call_timeout, deadline)
+    add_call = Messages.add_record(entry.path, new_spec)
+
+    case state.dbus.call(state.conn, add_call, call_timeout) do
+      {:ok, _reply} ->
+        commit_for_record_update(state, entry, old_spec, new_spec, deadline, waiter, token)
+
+      {:error, :disconnected} ->
+        disconnect_and_reply(state, waiter, token)
+
+      {:error, reason} ->
+        next_state =
+          begin_record_update_rollback(
+            state,
+            entry,
+            old_spec,
+            new_spec,
+            normalize_update_error(reason),
+            waiter,
+            token
+          )
+
+        {:noreply, next_state}
+    end
+  end
+
+  defp commit_for_record_update(state, entry, old_spec, new_spec, deadline, waiter, token) do
+    call_timeout = bounded_call_timeout(state.call_timeout, deadline)
+    commit_call = Messages.entry_group_commit(entry.path)
+
+    case state.dbus.call(state.conn, commit_call, call_timeout) do
+      {:ok, _reply} ->
+        arm_record_update(state, entry, old_spec, new_spec, deadline, waiter, token)
+
+      {:error, :disconnected} ->
+        disconnect_and_reply(state, waiter, token)
+
+      {:error, reason} ->
+        next_state =
+          begin_record_update_rollback(
+            state,
+            entry,
+            old_spec,
+            new_spec,
+            normalize_update_error(reason),
+            waiter,
+            token
+          )
+
+        {:noreply, next_state}
+    end
+  end
+
+  defp arm_record_update(state, entry, old_spec, new_spec, deadline, waiter, token) do
+    case check_setup_aborted(token, deadline) do
+      {:cancelled, froms} ->
+        ack_cancel_froms(froms)
+        drain_and_ack_cancels(token)
+
+        {:noreply, begin_record_update_rollback(state, entry, old_spec, new_spec, nil, nil, nil)}
+
+      :timeout ->
+        reply_pending_terminal(waiter, token, {:error, :timeout})
+
+        {:noreply, begin_record_update_rollback(state, entry, old_spec, new_spec, nil, nil, nil)}
+
+      :ok ->
+        timer_ref = maybe_start_timer(entry.id, remaining_ms(deadline))
+
+        upd = %{
+          phase: :updating,
+          old_spec: old_spec,
+          new_spec: new_spec,
+          failure_reason: nil
+        }
+
+        updated_entry = %{
+          entry
+          | waiter: waiter,
+            token: token,
+            timer_ref: timer_ref,
+            deadline: deadline,
+            record_update: upd
+        }
+
+        next_state = state |> put_entry(updated_entry) |> put_entry_token(token, entry.id)
+        {:noreply, next_state}
+    end
+  end
+
+  defp apply_record_update_signal(state, entry, %{phase: :updating} = upd, :established, _error) do
+    cancel_timer_safe(entry.timer_ref)
+
+    case check_setup_aborted(entry.token, entry.deadline) do
+      {:cancelled, froms} ->
+        ack_cancel_froms(froms)
+        drain_and_ack_cancels(entry.token)
+        begin_record_update_rollback(state, entry, upd.old_spec, upd.new_spec, nil, nil, nil)
+
+      :timeout ->
+        reply_pending_terminal(entry.waiter, entry.token, {:error, :timeout})
+        begin_record_update_rollback(state, entry, upd.old_spec, upd.new_spec, nil, nil, nil)
+
+      :ok ->
+        reply_waiter(entry.waiter, :ok)
+
+        next_machine = %{
+          entry.machine
+          | phase: :established,
+            registration: {:record, upd.new_spec}
+        }
+
+        cleared = clear_entry_token(state, entry)
+
+        put_entry(cleared, %{
+          entry
+          | machine: next_machine,
+            waiter: nil,
+            timer_ref: nil,
+            token: nil,
+            deadline: :infinity,
+            record_update: nil
+        })
+    end
+  end
+
+  defp apply_record_update_signal(state, entry, %{phase: :updating} = upd, :collision, _error) do
+    cancel_timer_safe(entry.timer_ref)
+
+    begin_record_update_rollback(
+      state,
+      entry,
+      upd.old_spec,
+      upd.new_spec,
+      :collision,
+      entry.waiter,
+      entry.token
+    )
+  end
+
+  defp apply_record_update_signal(state, entry, %{phase: :updating} = upd, :failure, error) do
+    cancel_timer_safe(entry.timer_ref)
+
+    begin_record_update_rollback(
+      state,
+      entry,
+      upd.old_spec,
+      upd.new_spec,
+      {:avahi_failure, error},
+      entry.waiter,
+      entry.token
+    )
+  end
+
+  defp apply_record_update_signal(
+         state,
+         entry,
+         %{phase: :rolling_back} = upd,
+         :established,
+         _error
+       ) do
+    cancel_timer_safe(entry.timer_ref)
+
+    if entry.waiter != nil do
+      reply_pending_terminal(entry.waiter, entry.token, {:error, upd.failure_reason})
+    end
+
+    restored_machine = %{
+      entry.machine
+      | phase: :established,
+        registration: {:record, upd.old_spec}
+    }
+
+    cleared = clear_entry_token(state, entry)
+
+    put_entry(cleared, %{
+      entry
+      | machine: restored_machine,
+        waiter: nil,
+        timer_ref: nil,
+        token: nil,
+        deadline: :infinity,
+        record_update: nil
+    })
+  end
+
+  defp apply_record_update_signal(
+         state,
+         entry,
+         %{phase: :rolling_back} = upd,
+         eg_state,
+         error
+       )
+       when eg_state in [:collision, :failure] do
+    rollback_err =
+      if eg_state == :collision, do: :collision, else: {:avahi_failure, error}
+
+    fail_unrecoverable_rollback(state, entry, upd.failure_reason, rollback_err)
+  end
+
+  defp apply_record_update_signal(state, _entry, _upd, _eg_state, _error), do: state
+
+  defp begin_record_update_rollback(
+         state,
+         entry,
+         old_spec,
+         new_spec,
+         failure_reason,
+         waiter,
+         token
+       ) do
+    cancel_timer_safe(entry.timer_ref)
+    cleared = clear_entry_token(state, entry)
+
+    base_entry = %{
+      entry
+      | waiter: nil,
+        timer_ref: nil,
+        token: nil,
+        deadline: :infinity,
+        record_update: nil
+    }
+
+    base_state = put_entry(cleared, base_entry)
+
+    case run_rollback_calls(base_state, entry.path, old_spec) do
+      :ok ->
+        arm_record_update_rollback(
+          base_state,
+          base_entry,
+          old_spec,
+          new_spec,
+          failure_reason,
+          waiter,
+          token
+        )
+
+      {:error, :disconnected} ->
+        reply_pending_terminal(waiter, token, {:error, :disconnected})
+        disconnect_state(base_state, :disconnected, false)
+
+      {:error, reason} ->
+        fail_unrecoverable_rollback(
+          base_state,
+          %{base_entry | waiter: waiter, token: token},
+          failure_reason,
+          normalize_update_error(reason)
+        )
+    end
+  end
+
+  defp run_rollback_calls(state, path, old_spec) do
+    with {:ok, _} <-
+           state.dbus.call(state.conn, Messages.entry_group_reset(path), state.call_timeout),
+         {:ok, _} <-
+           state.dbus.call(state.conn, Messages.add_record(path, old_spec), state.call_timeout),
+         {:ok, _} <-
+           state.dbus.call(state.conn, Messages.entry_group_commit(path), state.call_timeout) do
+      :ok
+    end
+  end
+
+  defp arm_record_update_rollback(
+         state,
+         base_entry,
+         old_spec,
+         new_spec,
+         failure_reason,
+         waiter,
+         token
+       ) do
+    {eff_waiter, eff_token} =
+      case consume_pending_cancel(token) do
+        {:cancelled, froms} ->
+          ack_cancel_froms(froms)
+          {nil, nil}
+
+        :none ->
+          {waiter, token}
+      end
+
+    timer_ref = maybe_start_timer(base_entry.id, state.call_timeout)
+
+    upd = %{
+      phase: :rolling_back,
+      old_spec: old_spec,
+      new_spec: new_spec,
+      failure_reason: failure_reason
+    }
+
+    updated_entry = %{
+      base_entry
+      | waiter: eff_waiter,
+        token: eff_token,
+        timer_ref: timer_ref,
+        deadline: :infinity,
+        record_update: upd
+    }
+
+    state |> put_entry(updated_entry) |> put_entry_token(eff_token, base_entry.id)
+  end
+
+  defp timeout_record_update(state, entry, %{phase: :updating} = upd) do
+    reply_pending_terminal(entry.waiter, entry.token, {:error, :timeout})
+    begin_record_update_rollback(state, entry, upd.old_spec, upd.new_spec, nil, nil, nil)
+  end
+
+  defp timeout_record_update(state, entry, %{phase: :rolling_back} = upd) do
+    fail_unrecoverable_rollback(state, entry, upd.failure_reason, :timeout)
+  end
+
+  defp cancel_pending_record_update(state, entry, %{phase: :updating} = upd) do
+    begin_record_update_rollback(state, entry, upd.old_spec, upd.new_spec, nil, nil, nil)
+  end
+
+  defp cancel_pending_record_update(state, entry, %{phase: :rolling_back}) do
+    put_entry(state, %{entry | waiter: nil, token: nil})
+  end
+
+  defp fail_unrecoverable_rollback(state, entry, failure_reason, rollback_err) do
+    cancel_timer_safe(entry.timer_ref)
+    cleared = clear_entry_token(state, entry)
+
+    if entry.waiter != nil do
+      reply_pending_terminal(entry.waiter, entry.token, {:error, failure_reason || rollback_err})
+    end
+
+    freed =
+      free_handle_on_cancel(cleared, %{
+        entry
+        | waiter: nil,
+          token: nil,
+          timer_ref: nil,
+          record_update: nil
+      })
+
+    if entry.sink != nil do
+      Kernel.send(entry.sink, {:avahi_event, entry.id, {:error, rollback_err}})
+    end
+
+    freed
+  end
+
+  defp disconnect_and_reply(state, waiter, token) do
+    disconnected = disconnect_state(state, :disconnected, false)
+    reply_pending_terminal(waiter, token, {:error, :disconnected})
+    {:noreply, disconnected}
+  end
+
+  defp normalize_update_error({:dbus_error, inner} = reason) do
+    if Messages.collision_error?(inner), do: :collision, else: reason
+  end
+
+  defp normalize_update_error(reason) do
+    if Messages.collision_error?(reason), do: :collision, else: reason
+  end
+
+  defp put_entry_token(state, nil, _handle_id), do: state
+
+  defp put_entry_token(state, token, handle_id) do
+    %{state | by_token: Map.put(state.by_token, token, handle_id)}
+  end
+
   defp run_entry_group_actions(%__MODULE__{connected?: false} = state, _handle_id, _actions) do
     state
   end
@@ -1877,6 +2389,15 @@ defmodule Zeroconf.Avahi.Server do
 
   defp apply_decoded_signal(
          state,
+         %{kind: :entry_group, record_update: upd} = entry,
+         {:state_changed, eg_state, error}
+       )
+       when upd != nil do
+    apply_record_update_signal(state, entry, upd, eg_state, error)
+  end
+
+  defp apply_decoded_signal(
+         state,
          %{kind: :entry_group, id: handle_id},
          {:state_changed, eg_state, error}
        ) do
@@ -1977,8 +2498,14 @@ defmodule Zeroconf.Avahi.Server do
         state_no_tok = %{state | by_token: next_by_token}
 
         case Map.fetch(state_no_tok.handles, handle_id) do
-          {:ok, entry} -> cancel_handle_entry(state_no_tok, %{entry | token: nil}, false)
-          :error -> state_no_tok
+          {:ok, %{record_update: upd} = entry} when upd != nil ->
+            cancel_pending_record_update(state_no_tok, %{entry | token: nil}, upd)
+
+          {:ok, entry} ->
+            cancel_handle_entry(state_no_tok, %{entry | token: nil}, false)
+
+          :error ->
+            state_no_tok
         end
 
       :error ->
@@ -2498,7 +3025,8 @@ defmodule Zeroconf.Avahi.Server do
       waiter: entry_opts.waiter,
       timer_ref: timer_ref,
       deadline: entry_opts.wait_deadline,
-      machine: entry_opts.machine
+      machine: entry_opts.machine,
+      record_update: nil
     }
 
     next_by_token =
