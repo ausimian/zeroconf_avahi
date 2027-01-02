@@ -56,4 +56,26 @@ defmodule Zeroconf.Avahi.Contract.LiveFixture do
 
   @impl Zeroconf.Contract.LiveFixture
   def baseline_monitor_pids(_zc), do: []
+
+  @impl Zeroconf.Contract.LiveFixture
+  def dual_stack_tracked_interfaces(zc, svc_name, svc_type) do
+    case :sys.get_state(zc).backend_state do
+      %{tracked_items: tracked} ->
+        tracked
+        |> Map.values()
+        |> Enum.flat_map(&dual_stack_interfaces_in_items(&1, svc_name, svc_type))
+        |> MapSet.new()
+
+      _other ->
+        MapSet.new()
+    end
+  end
+
+  defp dual_stack_interfaces_in_items(items, svc_name, svc_type) do
+    for {%Zeroconf.Instance{name: ^svc_name, type: ^svc_type, interface_index: if_idx}, protocols} <-
+          items,
+        MapSet.member?(protocols, 0) and MapSet.member?(protocols, 1) do
+      if_idx
+    end
+  end
 end
