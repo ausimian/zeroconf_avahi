@@ -38,6 +38,11 @@ defmodule Zeroconf.Avahi.Test.FakeDBus do
     :ok
   end
 
+  def send_late_signal(_bus, conn_id, owner_pid, match_ref, signal) do
+    send(owner_pid, {:fake_dbus_signal, conn_id, match_ref, signal})
+    :ok
+  end
+
   def set_script(bus, key, value) do
     GenServer.call(bus, {:set_script, key, value})
   end
@@ -325,33 +330,42 @@ defmodule Zeroconf.Avahi.Test.FakeDBus do
 
     case pop_script(state, member) do
       {{:stall, notify_pid}, next_state} ->
-        entry = %{conn_id: conn_id, owner: owner_pid, token: token, call: call}
-
-        updated = %{
-          next_state
-          | pending_calls: Map.put(next_state.pending_calls, call_ref, entry)
-        }
-
-        if is_pid(notify_pid) do
-          send(notify_pid, {:fake_dbus_stalled_call, call_ref, conn_id, owner_pid, token})
-        end
-
-        {:reply, {:ok, call_ref}, updated}
+        stall_async_call(call_ref, conn_id, owner_pid, token, call, notify_pid, next_state)
 
       {{:reply, reply}, next_state} ->
         send(owner_pid, {:fake_dbus_call_reply, conn_id, token, reply})
         {:reply, {:ok, call_ref}, next_state}
 
       {{:callback, fun}, next_state} when is_function(fun, 2) ->
-        {reply, updated_state} = fun.(call, next_state)
-        send(owner_pid, {:fake_dbus_call_reply, conn_id, token, reply})
-        {:reply, {:ok, call_ref}, updated_state}
+        case fun.(call, next_state) do
+          {:stall, notify_pid, updated_state} ->
+            stall_async_call(call_ref, conn_id, owner_pid, token, call, notify_pid, updated_state)
+
+          {reply, updated_state} ->
+            send(owner_pid, {:fake_dbus_call_reply, conn_id, token, reply})
+            {:reply, {:ok, call_ref}, updated_state}
+        end
 
       {:default, next_state} ->
         {:reply, reply, updated_state} = default_method_reply(conn_id, call, next_state)
         send(owner_pid, {:fake_dbus_call_reply, conn_id, token, reply})
         {:reply, {:ok, call_ref}, updated_state}
     end
+  end
+
+  defp stall_async_call(call_ref, conn_id, owner_pid, token, call, notify_pid, state) do
+    entry = %{conn_id: conn_id, owner: owner_pid, token: token, call: call}
+
+    updated = %{
+      state
+      | pending_calls: Map.put(state.pending_calls, call_ref, entry)
+    }
+
+    if is_pid(notify_pid) do
+      send(notify_pid, {:fake_dbus_stalled_call, call_ref, conn_id, owner_pid, token})
+    end
+
+    {:reply, {:ok, call_ref}, updated}
   end
 
   defp handle_method_call(conn_id, %{member: member} = call, state) do

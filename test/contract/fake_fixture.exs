@@ -9,6 +9,7 @@ defmodule Zeroconf.Avahi.Contract.FakeFixture do
   import Bitwise, only: [band: 2]
 
   alias Zeroconf.Avahi.Codec.{Flags, Messages}
+  alias Zeroconf.Avahi.Server, as: AvahiServer
   alias Zeroconf.Avahi.Test.FakeDBus
   alias Zeroconf.Codec.{Rdata, Txt}
   alias Zeroconf.Contract.Helpers
@@ -93,8 +94,11 @@ defmodule Zeroconf.Avahi.Contract.FakeFixture do
 
   @impl Zeroconf.Contract.Fixture
   def capture_handle(%{zc: zc}, ref) when is_reference(ref) do
-    {path, interface} = lookup_avahi_object!(zc, ref)
-    {:captured, path, interface}
+    {:ok, handle_id} = Helpers.backend_ref_for(zc, ref)
+    %{backend_state: %{server: avahi_server}} = :sys.get_state(zc)
+    %{handles: handles, conn: %{conn_id: conn_id}} = :sys.get_state(avahi_server)
+    %{path: path, interface: interface, match_ref: match_ref} = Map.fetch!(handles, handle_id)
+    {:captured, avahi_server, conn_id, match_ref, path, interface}
   end
 
   @impl Zeroconf.Contract.Fixture
@@ -108,44 +112,39 @@ defmodule Zeroconf.Avahi.Contract.FakeFixture do
   end
 
   @impl Zeroconf.Contract.Fixture
-  def script_resolve_service(%{bus: bus}, %Instance{} = inst, response) do
+  def script_resolve_service(%{scripts: scripts}, %Instance{} = inst, response) do
     signals = encode_service_resolver_signals(inst, response)
 
-    FakeDBus.set_script(bus, {:on_start, Messages.service_resolver_interface()}, [
-      {:signals, signals}
-    ])
-  end
-
-  @impl Zeroconf.Contract.Fixture
-  def script_resolve_host(%{bus: bus}, hostname, :stall) do
-    FakeDBus.set_script(bus, {:on_start, Messages.record_browser_interface()}, {:signals, []})
-    _ = hostname
-    :ok
-  end
-
-  def script_resolve_host(%{bus: bus}, hostname, events) when is_list(events) do
-    signals = Enum.map(events, &encode_host_record_event(hostname, &1))
-
-    FakeDBus.set_script(
-      bus,
-      {:on_start, Messages.record_browser_interface()},
-      {:signals, signals}
+    put_script(
+      scripts,
+      {:resolve_service, inst.name, trim_dot(inst.type), trim_dot(inst.domain)},
+      signals
     )
   end
 
   @impl Zeroconf.Contract.Fixture
-  def script_query_record(%{bus: bus}, _name, _rr_type, :stall) do
-    FakeDBus.set_script(bus, {:on_start, Messages.record_browser_interface()}, {:signals, []})
+  def script_resolve_host(%{scripts: scripts}, hostname, :stall) do
+    put_script(scripts, {:resolve_host, trim_dot(hostname)}, %{a: [], aaaa: [], error: []})
   end
 
-  def script_query_record(%{bus: bus}, _name, _rr_type, events) when is_list(events) do
+  def script_resolve_host(%{scripts: scripts}, hostname, events) when is_list(events) do
+    put_script(
+      scripts,
+      {:resolve_host, trim_dot(hostname)},
+      partition_host_events(hostname, events)
+    )
+  end
+
+  @impl Zeroconf.Contract.Fixture
+  def script_query_record(%{scripts: scripts}, name, rr_type, :stall) do
+    {:ok, rr_code} = Record.rr_type_to_code(rr_type)
+    put_script(scripts, {:query_record, trim_dot(name), rr_code}, [])
+  end
+
+  def script_query_record(%{scripts: scripts}, name, rr_type, events) when is_list(events) do
+    {:ok, rr_code} = Record.rr_type_to_code(rr_type)
     signals = Enum.map(events, &encode_record_event/1)
-
-    FakeDBus.set_script(
-      bus,
-      {:on_start, Messages.record_browser_interface()},
-      {:signals, signals}
-    )
+    put_script(scripts, {:query_record, trim_dot(name), rr_code}, signals)
   end
 
   @impl Zeroconf.Contract.Fixture
@@ -163,13 +162,12 @@ defmodule Zeroconf.Avahi.Contract.FakeFixture do
   end
 
   @impl Zeroconf.Contract.Fixture
-  def script_stalled_resolve_service(
-        %{bus: bus, scripts: scripts},
-        %Instance{} = inst,
-        notify_pid
-      ) do
-    put_script(scripts, {:stall_service_resolver, inst.name, inst.type}, {notify_pid, inst})
-    FakeDBus.set_script(bus, {:on_start, Messages.service_resolver_interface()}, [{:signals, []}])
+  def script_stalled_resolve_service(%{scripts: scripts}, %Instance{} = inst, notify_pid) do
+    put_script(
+      scripts,
+      {:stall_service_resolver, inst.name, trim_dot(inst.type)},
+      {notify_pid, inst}
+    )
   end
 
   @impl Zeroconf.Contract.Fixture
@@ -189,14 +187,20 @@ defmodule Zeroconf.Avahi.Contract.FakeFixture do
   end
 
   @impl Zeroconf.Contract.Fixture
-  def release_stalled_registration(%{bus: bus}, {:avahi_reg_stall, path}) do
-    FakeDBus.emit_signal(
-      bus,
-      path,
-      Messages.entry_group_interface(),
-      "StateChanged",
-      [Flags.entry_group_established(), ""]
-    )
+  def release_stalled_registration(%{zc: zc}, {:avahi_reg_stall, _path, token, spec}) do
+    %{backend_state: %{server: avahi_server}} = :sys.get_state(zc)
+    # Wait for Avahi.Server to finish any queued cancellation of the abandoned attempt,
+    # then create a genuine live EntryGroup handle and deliver a late handle-bearing
+    # completion for the retired token so Zeroconf.Avahi's late-handle cleanup frees it.
+    _ = :sys.get_state(avahi_server)
+
+    {:ok, live_handle_id, {:service, est}} =
+      AvahiServer.register_service(avahi_server, spec)
+
+    send(zc, {:avahi_pending_reply, token, {:ok, live_handle_id, {:service, est}}})
+    _ = :sys.get_state(zc)
+    _ = :sys.get_state(avahi_server)
+    :ok
   end
 
   @impl Zeroconf.Contract.Fixture
@@ -206,9 +210,18 @@ defmodule Zeroconf.Avahi.Contract.FakeFixture do
   end
 
   @impl Zeroconf.Contract.Fixture
-  def emit_event(%{bus: bus}, {:captured, path, interface}, event) do
+  def emit_event(
+        %{zc: zc, bus: bus},
+        {:captured, avahi_server, conn_id, match_ref, path, interface},
+        event
+      ) do
     {member, body} = encode_discovery_signal(interface, event)
-    FakeDBus.emit_signal(bus, path, interface, member, body)
+    signal = %{path: path, interface: interface, member: member, body: body}
+    :ok = FakeDBus.send_late_signal(bus, conn_id, avahi_server, match_ref, signal)
+
+    if Process.alive?(avahi_server), do: _ = :sys.get_state(avahi_server)
+    if Process.alive?(zc), do: _ = :sys.get_state(zc)
+    :ok
   end
 
   def emit_event(%{zc: zc, bus: bus}, ref, event) when is_reference(ref) do
@@ -312,11 +325,18 @@ defmodule Zeroconf.Avahi.Contract.FakeFixture do
     FakeDBus.set_script(bus, "AddService", {:callback, &handle_add_service(scripts, &1, &2)})
     FakeDBus.set_script(bus, "AddRecord", {:callback, &handle_add_record(scripts, &1, &2)})
     FakeDBus.set_script(bus, "Commit", {:callback, &handle_commit(scripts, &1, &2)})
+    FakeDBus.set_script(bus, "Start", {:callback, &handle_start(scripts, &1, &2)})
 
     FakeDBus.set_script(
       bus,
       "ServiceResolverPrepare",
       {:callback, &handle_service_resolver_prepare(scripts, &1, &2)}
+    )
+
+    FakeDBus.set_script(
+      bus,
+      "RecordBrowserPrepare",
+      {:callback, &handle_record_browser_prepare(scripts, &1, &2)}
     )
 
     FakeDBus.set_script(
@@ -328,12 +348,25 @@ defmodule Zeroconf.Avahi.Contract.FakeFixture do
 
   defp handle_add_service(
          scripts,
-         %{path: path, args: [_if, _proto, _flags, name | _rest]},
+         %{path: path, args: [iface, proto, flags, name, type, domain, host, port | _rest]},
          state
        ) do
     case pop_script(scripts, {:stall_register_service, name}) do
       {:ok, notify_pid} ->
-        put_script(scripts, {:stall_commit_path, path}, notify_pid)
+        spec = %{
+          interface: iface,
+          protocol: proto,
+          flags: flags,
+          name: name,
+          type: type,
+          domain: domain,
+          host: host,
+          port: port,
+          txt: [],
+          subtypes: []
+        }
+
+        put_script(scripts, {:stall_commit_path, path}, {notify_pid, spec})
         {{:ok, []}, state}
 
       :default ->
@@ -353,8 +386,14 @@ defmodule Zeroconf.Avahi.Contract.FakeFixture do
 
   defp handle_commit(scripts, %{path: path}, state) do
     case pop_script(scripts, {:stall_commit_path, path}) do
-      {:ok, notify_pid} ->
-        send(notify_pid, {:stalled_registration, {:avahi_reg_stall, path}})
+      {:ok, {notify_pid, spec}} ->
+        avahi_server = state.connections |> Map.values() |> List.first()
+
+        spawn(fn ->
+          token = lookup_pending_token_for_path(avahi_server, path)
+          send(notify_pid, {:stalled_registration, {:avahi_reg_stall, path, token, spec}})
+        end)
+
         {{:ok, []}, state}
 
       :default ->
@@ -366,9 +405,51 @@ defmodule Zeroconf.Avahi.Contract.FakeFixture do
     end
   end
 
+  defp lookup_pending_token_for_path(avahi_server, path) do
+    %{handles: handles} = :sys.get_state(avahi_server)
+    entry = Enum.find(Map.values(handles), &(&1.path == path))
+    entry.token
+  end
+
+  defp handle_start(scripts, %{path: path, interface: interface}, state) do
+    matched? =
+      Enum.any?(state.matches, fn {_ref, %{rule: rule}} ->
+        Map.get(rule, :path) in [nil, path] and Map.get(rule, :interface) == interface
+      end)
+
+    objects =
+      Map.update(state.objects, path, %{started?: true}, fn obj ->
+        %{obj | started?: true}
+      end)
+
+    next_state = %{
+      state
+      | objects: objects,
+        start_before_match?: state.start_before_match? or not matched?
+    }
+
+    case pop_script(scripts, {:on_start_path, path}) do
+      {:ok, signals} ->
+        Enum.each(signals, fn {member, body} ->
+          deliver_signal(next_state, path, interface, member, body)
+        end)
+
+      :default ->
+        :ok
+    end
+
+    {{:ok, []}, next_state}
+  end
+
   defp deliver_state_changed(state, path, state_code, msg) do
-    interface = Messages.entry_group_interface()
-    signal = %{path: path, interface: interface, member: "StateChanged", body: [state_code, msg]}
+    deliver_signal(state, path, Messages.entry_group_interface(), "StateChanged", [
+      state_code,
+      msg
+    ])
+  end
+
+  defp deliver_signal(state, path, interface, member, body) do
+    signal = %{path: path, interface: interface, member: member, body: body}
 
     Enum.each(state.matches, fn {ref, %{conn_id: conn_id, owner: owner, rule: rule}} ->
       if Map.get(rule, :path) in [nil, path] and Map.get(rule, :interface) in [nil, interface] do
@@ -402,30 +483,71 @@ defmodule Zeroconf.Avahi.Contract.FakeFixture do
 
   defp handle_service_resolver_prepare(
          scripts,
-         %{args: [_if, _proto, name, type | _rest]},
+         %{args: [_if, _proto, name, type, domain | _rest]},
          state
        ) do
-    id = state.next_obj_id
-    path = "/Client0/ServiceResolver#{id}"
-    conn_id = state.connections |> Map.keys() |> List.first(1)
+    {path, updated} =
+      allocate_fake_object(state, "ServiceResolver", Messages.service_resolver_interface())
 
-    obj = %{
-      conn_id: conn_id,
-      interface: Messages.service_resolver_interface(),
-      started?: false
-    }
+    norm_type = trim_dot(type)
+    norm_domain = trim_dot(domain)
 
-    updated = %{state | next_obj_id: id + 1, objects: Map.put(state.objects, path, obj)}
-
-    case pop_script(scripts, {:stall_service_resolver, name, type}) do
+    case pop_script(scripts, {:stall_service_resolver, name, norm_type}) do
       {:ok, {notify_pid, inst}} ->
         send(notify_pid, {:stalled_lookup, {:avahi_stall, path, inst}})
 
       :default ->
-        :ok
+        case pop_service_resolver_script(scripts, name, norm_type, norm_domain) do
+          {:ok, signals} -> put_script(scripts, {:on_start_path, path}, signals)
+          :default -> :ok
+        end
     end
 
     {{:ok, [path]}, updated}
+  end
+
+  defp pop_service_resolver_script(scripts, name, norm_type, norm_domain) do
+    case pop_script(scripts, {:resolve_service, name, norm_type, norm_domain}) do
+      {:ok, signals} ->
+        {:ok, signals}
+
+      :default when norm_domain == "" ->
+        pop_script(scripts, {:resolve_service, name, norm_type, "local"})
+
+      :default ->
+        :default
+    end
+  end
+
+  defp handle_record_browser_prepare(
+         scripts,
+         %{args: [_if, _proto, name, _clazz, rr_type | _rest]},
+         state
+       ) do
+    {path, updated} =
+      allocate_fake_object(state, "RecordBrowser", Messages.record_browser_interface())
+
+    norm_name = trim_dot(name)
+
+    signals =
+      case pop_script(scripts, {:query_record, norm_name, rr_type}) do
+        {:ok, record_signals} -> record_signals
+        :default -> pop_host_browser_signals(scripts, norm_name, rr_type)
+      end
+
+    if signals != [] do
+      put_script(scripts, {:on_start_path, path}, signals)
+    end
+
+    {{:ok, [path]}, updated}
+  end
+
+  defp allocate_fake_object(state, prefix, interface) do
+    id = state.next_obj_id
+    path = "/Client0/#{prefix}#{id}"
+    conn_id = state.connections |> Map.keys() |> List.first(1)
+    obj = %{conn_id: conn_id, interface: interface, started?: false}
+    {path, %{state | next_obj_id: id + 1, objects: Map.put(state.objects, path, obj)}}
   end
 
   defp handle_resolve_address(scripts, %{args: [iface, proto, addr, flags]}, state) do
@@ -442,7 +564,7 @@ defmodule Zeroconf.Avahi.Contract.FakeFixture do
         {{:error, reason}, state}
 
       {:ok, :stall} ->
-        {{:error, :timeout}, state}
+        {:stall, nil, state}
 
       :default ->
         {{:ok, [iface, proto, proto, addr, "resolved.local", flags]}, state}
@@ -567,12 +689,73 @@ defmodule Zeroconf.Avahi.Contract.FakeFixture do
     ]
   end
 
-  defp encode_host_record_event(hostname, {:address_added, ip, ifi}) do
+  defp partition_host_events(hostname, events) do
+    Enum.reduce(events, %{a: [], aaaa: [], error: []}, fn event, acc ->
+      case event do
+        {:address_added, ip, ifi} when tuple_size(ip) == 4 ->
+          %{acc | a: acc.a ++ [encode_host_ip_signal("ItemNew", hostname, ip, ifi)]}
+
+        {:address_removed, ip, ifi} when tuple_size(ip) == 4 ->
+          %{acc | a: acc.a ++ [encode_host_ip_signal("ItemRemove", hostname, ip, ifi)]}
+
+        {:address_added, ip, ifi} when tuple_size(ip) == 8 ->
+          %{acc | aaaa: acc.aaaa ++ [encode_host_ip_signal("ItemNew", hostname, ip, ifi)]}
+
+        {:address_removed, ip, ifi} when tuple_size(ip) == 8 ->
+          %{acc | aaaa: acc.aaaa ++ [encode_host_ip_signal("ItemRemove", hostname, ip, ifi)]}
+
+        {:error, reason} ->
+          %{acc | error: acc.error ++ [{"Failure", [to_string(reason)]}]}
+      end
+    end)
+  end
+
+  defp pop_host_browser_signals(scripts, norm_name, rr_type) do
+    bucket = host_bucket_for_rr_type(rr_type)
+
+    if bucket == nil do
+      []
+    else
+      Agent.get_and_update(scripts, fn map ->
+        take_host_bucket(map, {:resolve_host, norm_name}, bucket)
+      end)
+    end
+  end
+
+  defp host_bucket_for_rr_type(rr_type) do
+    cond do
+      rr_type == Flags.dns_type_a() -> :a
+      rr_type == Flags.dns_type_aaaa() -> :aaaa
+      true -> nil
+    end
+  end
+
+  defp take_host_bucket(map, key, bucket) do
+    case Map.fetch(map, key) do
+      :error ->
+        {[], map}
+
+      {:ok, entry} ->
+        signals = Map.fetch!(entry, bucket) ++ entry.error
+        remaining = %{entry | bucket => [], error: []}
+
+        next_map =
+          if remaining.a == [] and remaining.aaaa == [] and remaining.error == [] do
+            Map.delete(map, key)
+          else
+            Map.put(map, key, remaining)
+          end
+
+        {signals, next_map}
+    end
+  end
+
+  defp encode_host_ip_signal(member, hostname, ip, ifi) do
     {:ok, rr_type_atom, rdata} = Rdata.encode_ip(ip)
     rr_type = if rr_type_atom == :a, do: Flags.dns_type_a(), else: Flags.dns_type_aaaa()
     proto = ip_proto(ip)
 
-    {"ItemNew",
+    {member,
      [
        Flags.interface_from_index(ifi),
        proto,
@@ -584,10 +767,10 @@ defmodule Zeroconf.Avahi.Contract.FakeFixture do
      ]}
   end
 
-  defp encode_host_record_event(_hostname, {:error, reason}), do: {"Failure", [to_string(reason)]}
-
   defp ip_proto({_, _, _, _}), do: Flags.proto_inet()
   defp ip_proto({_, _, _, _, _, _, _, _}), do: Flags.proto_inet6()
+
+  defp trim_dot(str), do: String.trim_trailing(str, ".")
 
   defp format_ip(ip), do: ip |> :inet.ntoa() |> List.to_string()
 
