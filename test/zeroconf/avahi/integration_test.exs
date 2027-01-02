@@ -261,12 +261,12 @@ defmodule Zeroconf.Avahi.IntegrationTest do
       }
 
       assert {:ok, rec_ref} = Zeroconf.register_record(zc, record)
-      wait_for_record_added(watch_ref, rec_name, :txt, rdata_v1)
+      assert %Record{ttl: nil} = wait_for_record_added(watch_ref, rec_name, :txt, rdata_v1)
 
       assert :ok = Zeroconf.update_record(zc, rec_ref, rdata_v2, ttl: 60)
-      wait_for_record_added(watch_ref, rec_name, :txt, rdata_v2)
+      assert %Record{ttl: nil} = wait_for_record_added(watch_ref, rec_name, :txt, rdata_v2)
 
-      assert [%Record{name: ^rec_name, type: :txt, class: :in, rdata: ^rdata_v2}] =
+      assert [%Record{name: ^rec_name, type: :txt, class: :in, rdata: ^rdata_v2, ttl: nil}] =
                zc
                |> Zeroconf.query_record(rec_name, :txt, timeout: @resolve_timeout)
                |> Stream.filter(&(&1.rdata == rdata_v2))

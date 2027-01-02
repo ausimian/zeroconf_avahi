@@ -17,6 +17,10 @@ defmodule Zeroconf.Avahi do
     * `:watch_daemon` — watch `Server2.StateChanged` and `NameOwnerChanged` for
       `org.freedesktop.Avahi` (default `true`).
 
+  Unknown or duplicate keys in `:backend_opts` are rejected with
+  `{:error, %Zeroconf.Error{reason: :invalid_option, detail: {:unknown_option, key}}}`
+  or `{:duplicate_option, key}`.
+
   ## Reverse Lookup Policy (`resolve_address/3`)
 
   `resolve_address/3` mirrors `zeroconf_bonjour`'s reverse-lookup flag policy
@@ -66,10 +70,13 @@ defmodule Zeroconf.Avahi do
   alias Zeroconf.Codec.Txt
   alias Zeroconf.{Error, Instance, Record, Service}
 
+  @init_opt_keys [:dbus, :dbus_opts, :call_timeout, :max_retries, :watch_daemon]
   @default_call_timeout 5_000
   @default_max_retries 5
   @call_timeout_grace 1_000
   @pending_timeout_grace 25
+  @max_u16 65_535
+  @max_u32 0xFFFF_FFFF
 
   @type deadline :: integer() | :infinity
 
@@ -135,12 +142,12 @@ defmodule Zeroconf.Avahi do
   end
 
   defp parse_init_opts(opts) do
-    with :ok <- validate_keyword_list(opts, :opts),
-         dbus = Keyword.get(opts, :dbus, RebusTransport),
-         dbus_opts = Keyword.get(opts, :dbus_opts, []),
-         call_timeout = Keyword.get(opts, :call_timeout, @default_call_timeout),
-         max_retries = Keyword.get(opts, :max_retries, @default_max_retries),
-         watch_daemon = Keyword.get(opts, :watch_daemon, true),
+    with {:ok, map} <- parse_known_init_opts(opts),
+         dbus = Map.get(map, :dbus, RebusTransport),
+         dbus_opts = Map.get(map, :dbus_opts, []),
+         call_timeout = Map.get(map, :call_timeout, @default_call_timeout),
+         max_retries = Map.get(map, :max_retries, @default_max_retries),
+         watch_daemon = Map.get(map, :watch_daemon, true),
          :ok <- validate_dbus_module(dbus),
          :ok <- validate_keyword_list(dbus_opts, :dbus_opts),
          :ok <- validate_timeout(call_timeout, :call_timeout),
@@ -156,6 +163,27 @@ defmodule Zeroconf.Avahi do
       ]
 
       {:ok, server_opts, call_timeout}
+    end
+  end
+
+  defp parse_known_init_opts(opts) do
+    with :ok <- validate_keyword_list(opts, :opts) do
+      collect_init_opts(opts, %{})
+    end
+  end
+
+  defp collect_init_opts([], acc), do: {:ok, acc}
+
+  defp collect_init_opts([{key, val} | rest], acc) do
+    cond do
+      key not in @init_opt_keys ->
+        {:error, Error.new(:invalid_option, {:unknown_option, key})}
+
+      Map.has_key?(acc, key) ->
+        {:error, Error.new(:invalid_option, {:duplicate_option, key})}
+
+      true ->
+        collect_init_opts(rest, Map.put(acc, key, val))
     end
   end
 
@@ -244,8 +272,9 @@ defmodule Zeroconf.Avahi do
     shared = Keyword.get(opts, :shared, false)
 
     with :ok <- validate_avahi_ttl(record.ttl),
-         {:ok, rr_class} <- Flags.encode_rr_class(record.class),
-         {:ok, rr_type} <- Flags.encode_rr_type(record.type) do
+         :ok <- validate_rdata(record.rdata),
+         {:ok, rr_class} <- encode_rr_class(record.class),
+         {:ok, rr_type} <- encode_rr_type(record.type) do
       spec = %{
         interface: Flags.interface_from_index(record.interface_index),
         protocol: Flags.proto_unspec(),
@@ -281,10 +310,10 @@ defmodule Zeroconf.Avahi do
   def update_record(handle_id, rdata, opts, %__MODULE__{} = state) do
     ttl = Keyword.get(opts, :ttl, Flags.default_ttl_host_name())
 
-    case validate_avahi_ttl(ttl) do
-      :ok ->
-        do_update_record(state, handle_id, rdata, ttl, call_deadline(opts, state.call_timeout))
-
+    with :ok <- validate_rdata(rdata),
+         :ok <- validate_avahi_ttl(ttl) do
+      do_update_record(state, handle_id, rdata, ttl, call_deadline(opts, state.call_timeout))
+    else
       {:error, reason} ->
         {:error, to_error(reason), state}
     end
@@ -351,8 +380,8 @@ defmodule Zeroconf.Avahi do
 
   @impl Zeroconf.Backend
   def watch_record(name, rr_type, opts, %__MODULE__{} = state) do
-    with {:ok, rr_class} <- Flags.encode_rr_class(Keyword.get(opts, :class, :in)),
-         {:ok, encoded_type} <- Flags.encode_rr_type(rr_type) do
+    with {:ok, rr_class} <- encode_rr_class(Keyword.get(opts, :class, :in)),
+         {:ok, encoded_type} <- encode_rr_type(rr_type) do
       params = %{
         interface: Flags.interface_from_index(Keyword.get(opts, :interface_index, 0)),
         protocol: Flags.proto_unspec(),
@@ -690,13 +719,17 @@ defmodule Zeroconf.Avahi do
   end
 
   defp translate_handle_event(state, handle_id, :record_browser, {:item_new, item}) do
-    record = build_record(item)
-    {:ok, [{:event, handle_id, {:record_added, record}}], state}
+    case build_record(item) do
+      {:ok, record} -> {:ok, [{:event, handle_id, {:record_added, record}}], state}
+      :error -> {:ok, [], state}
+    end
   end
 
   defp translate_handle_event(state, handle_id, :record_browser, {:item_remove, item}) do
-    record = build_record(item)
-    {:ok, [{:event, handle_id, {:record_removed, record}}], state}
+    case build_record(item) do
+      {:ok, record} -> {:ok, [{:event, handle_id, {:record_removed, record}}], state}
+      :error -> {:ok, [], state}
+    end
   end
 
   defp translate_handle_event(state, handle_id, :host_name_resolver, {:found, found}) do
@@ -794,23 +827,33 @@ defmodule Zeroconf.Avahi do
   end
 
   defp build_record(item) do
-    %Record{
-      name: item.name,
-      type: decode_zeroconf_rr_type(item.type),
-      class: Flags.decode_rr_class(item.class),
-      rdata: item.rdata,
-      ttl: 0,
-      interface_index: Flags.index_from_interface(item.interface)
-    }
+    with {:ok, rr_type} <- Record.code_to_rr_type(item.type),
+         {:ok, rr_class} <- Record.code_to_rr_class(item.class) do
+      {:ok,
+       %Record{
+         name: item.name,
+         type: rr_type,
+         class: rr_class,
+         rdata: item.rdata,
+         ttl: nil,
+         interface_index: Flags.index_from_interface(item.interface)
+       }}
+    end
   end
 
-  defp decode_zeroconf_rr_type(1), do: :a
-  defp decode_zeroconf_rr_type(5), do: :cname
-  defp decode_zeroconf_rr_type(12), do: :ptr
-  defp decode_zeroconf_rr_type(16), do: :txt
-  defp decode_zeroconf_rr_type(28), do: :aaaa
-  defp decode_zeroconf_rr_type(33), do: :srv
-  defp decode_zeroconf_rr_type(n) when is_integer(n) and n >= 0 and n <= 65_535, do: n
+  defp encode_rr_class(rr_class) do
+    case Record.rr_class_to_code(rr_class) do
+      {:ok, code} -> {:ok, code}
+      :error -> {:error, {:invalid_option, {:class, rr_class}}}
+    end
+  end
+
+  defp encode_rr_type(rr_type) do
+    case Record.rr_type_to_code(rr_type) do
+      {:ok, code} -> {:ok, code}
+      :error -> {:error, {:invalid_option, {:type, rr_type}}}
+    end
+  end
 
   defp safe_call(fun) do
     fun.()
@@ -822,8 +865,15 @@ defmodule Zeroconf.Avahi do
   defp call_timeout_with_grace(:infinity), do: :infinity
   defp call_timeout_with_grace(ms) when is_integer(ms) and ms >= 0, do: ms + @call_timeout_grace
 
-  defp validate_avahi_ttl(ttl) when is_integer(ttl) and ttl >= 1, do: :ok
+  defp validate_avahi_ttl(ttl) when is_integer(ttl) and ttl >= 1 and ttl <= @max_u32, do: :ok
   defp validate_avahi_ttl(ttl), do: {:error, {:invalid_option, {:ttl, ttl}}}
+
+  defp validate_rdata(rdata) when is_binary(rdata) and byte_size(rdata) <= @max_u16, do: :ok
+
+  defp validate_rdata(rdata) when is_binary(rdata),
+    do: {:error, {:invalid_option, {:rdata, :too_long}}}
+
+  defp validate_rdata(other), do: {:error, {:invalid_option, {:rdata, other}}}
 
   defp format_ip(ip), do: ip |> :inet.ntoa() |> List.to_string()
 
@@ -853,11 +903,13 @@ defmodule Zeroconf.Avahi do
       else: {:error, Error.new(:invalid_option, {key, opts})}
   end
 
-  defp validate_dbus_module(mod) when is_atom(mod) and mod != nil, do: :ok
+  defp validate_dbus_module(mod) when is_atom(mod) and mod != nil and not is_boolean(mod),
+    do: :ok
+
   defp validate_dbus_module(other), do: {:error, Error.new(:invalid_option, {:dbus, other})}
 
   defp validate_timeout(:infinity, _key), do: :ok
-  defp validate_timeout(ms, _key) when is_integer(ms) and ms >= 0, do: :ok
+  defp validate_timeout(ms, _key) when is_integer(ms) and ms >= 0 and ms <= @max_u32, do: :ok
   defp validate_timeout(other, key), do: {:error, Error.new(:invalid_option, {key, other})}
 
   defp validate_non_neg_integer(n, _key) when is_integer(n) and n >= 0, do: :ok
@@ -889,8 +941,6 @@ defmodule Zeroconf.Avahi do
   defp to_error(:disconnected), do: Error.new(:disconnected)
   defp to_error(:not_found), do: Error.new(:not_found)
   defp to_error({:invalid_option, detail}), do: Error.new(:invalid_option, detail)
-  defp to_error(:invalid_rr_class), do: Error.new(:invalid_option, :class)
-  defp to_error(:invalid_rr_type), do: Error.new(:invalid_option, :type)
   defp to_error(:invalid_registration), do: Error.new(:invalid_option, :registration)
   defp to_error(:invalid_update), do: Error.new(:invalid_option, :update)
   defp to_error(:not_established), do: Error.new(:invalid_state, :not_established)
